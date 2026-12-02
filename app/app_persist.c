@@ -272,12 +272,75 @@ static void AppPersist_ReadUi(DM_UiFlashRecord_t *record)
   memcpy(record, raw + 256U + 32U, sizeof(*record));
 }
 
+/* Tool edits append two flash words. A partial append fails the CRC and the
+ * preceding profile is still readable. Other sector saves compact the log. */
+typedef struct {
+  uint32_t version_magic;
+  ArmToolProfile tool;
+  uint32_t reserved[7];
+  uint32_t crc32;
+} ToolRecord;
+_Static_assert(sizeof(ToolRecord) == 64, "tool record alignment");
+#define TOOL_RECORD_V1 0x31544D44U
+#define TOOL_RECORD_COUNT ((128U * 1024U - DM_PERSIST_SPAN) / sizeof(ToolRecord))
+
+static void read_tool_slot(unsigned i, ToolRecord *r)
+{
+  const uintptr_t addr = DM_ZERO_FLASH_ADDRESS + DM_PERSIST_SPAN + i*sizeof(*r);
+  SCB_InvalidateDCache_by_Addr((volatile void *)addr, sizeof(*r));
+  memcpy(r, (const void *)addr, sizeof(*r));
+}
+
+/* Return the first unused slot; keep the latest valid committed profile. */
+static unsigned scan_tools(ToolRecord *latest)
+{
+  memset(latest, 0, sizeof(*latest));
+  for (unsigned i = 0; i < TOOL_RECORD_COUNT; ++i) {
+    ToolRecord r;
+    read_tool_slot(i, &r);
+    if (r.version_magic == UINT32_MAX) {
+      ToolRecord erased;
+      memset(&erased, 0xff, sizeof(erased));
+      if (!memcmp(&erased, &r, sizeof(r))) return i;
+    }
+    if (r.version_magic == TOOL_RECORD_V1 && ToolProfile_Valid(&r.tool) &&
+        r.crc32 == AppPersist_Crc32((const uint8_t *)&r, offsetof(ToolRecord, crc32)))
+      *latest = r;
+  }
+  return TOOL_RECORD_COUNT;
+}
+
+uint8_t AppPersist_LoadTool(ArmToolProfile *tool)
+{
+  ToolRecord r;
+  scan_tools(&r);
+  if (r.version_magic != TOOL_RECORD_V1) return 0;
+  *tool = r.tool;
+  return 1;
+}
+
+static HAL_StatusTypeDef program_tool(unsigned slot, const ToolRecord *r)
+{
+  uint8_t word[32] __attribute__((aligned(32)));
+  const uint32_t addr = DM_ZERO_FLASH_ADDRESS + DM_PERSIST_SPAN + slot*sizeof(*r);
+  for (unsigned i = 0; i < sizeof(*r); i += sizeof(word)) {
+    memcpy(word, (const uint8_t *)r+i, sizeof(word));
+    if (HAL_FLASH_Program(FLASH_TYPEPROGRAM_FLASHWORD, addr+i, (uint32_t)word) != HAL_OK)
+      return HAL_ERROR;
+  }
+  ToolRecord verify;
+  read_tool_slot(slot, &verify);
+  return memcmp(r, &verify, sizeof(verify)) == 0 ? HAL_OK : HAL_ERROR;
+}
+
 /* Erases the sector and programs the 256-byte control area (`control`, raw
  * bytes as read or built; NULL leaves it erased), the network record (`net`)
  * and the UI record (`ui`; NULL leaves each erased), then reads them back. */
 static uint8_t AppPersist_WriteSector(const void *control, const DM_NetFlashRecord_t *net,
                                       const DM_UiFlashRecord_t *ui)
 {
+  ToolRecord keep;
+  scan_tools(&keep);
   HAL_StatusTypeDef status = HAL_FLASH_Unlock();
   if (status != HAL_OK)
   {
@@ -314,6 +377,7 @@ static uint8_t AppPersist_WriteSector(const void *control, const DM_NetFlashReco
     status = HAL_FLASH_Program(FLASH_TYPEPROGRAM_FLASHWORD, DM_UI_FLASH_ADDRESS,
                                (uint32_t)flash_word);
   }
+  if (status == HAL_OK && keep.version_magic == TOOL_RECORD_V1) status = program_tool(0, &keep);
   (void)HAL_FLASH_Lock();
   if (status == HAL_OK)
   {
@@ -546,4 +610,26 @@ uint8_t AppPersist_SaveLanguage(uint8_t language)
   if (written != 0U)
     printf("UI: language %u saved to MCU Flash seq=%lu\r\n", (unsigned)language, (unsigned long)record.sequence);
   return written;
+}
+
+uint8_t AppPersist_SaveTool(const ArmToolProfile *tool)
+{
+  if (!ToolProfile_Valid(tool) || !AppPersist_TryLock()) return 0;
+  ToolRecord previous, record = {.version_magic = TOOL_RECORD_V1, .tool = *tool};
+  const unsigned slot = scan_tools(&previous);
+  uint8_t ok = 0;
+  if (previous.version_magic && !memcmp(tool, &previous.tool, sizeof(*tool))) {
+    ok = 1;
+  } else if (slot < TOOL_RECORD_COUNT) {
+    record.crc32 = AppPersist_Crc32((const uint8_t *)&record, offsetof(ToolRecord, crc32));
+    if (HAL_FLASH_Unlock() == HAL_OK) {
+      __HAL_FLASH_CLEAR_FLAG(FLASH_FLAG_ALL_ERRORS_BANK2);
+      ok = program_tool(slot, &record) == HAL_OK;
+      (void)HAL_FLASH_Lock();
+    }
+  } else {
+    printf("TOOL: configuration sector full; existing profile preserved\r\n");
+  }
+  AppPersist_Unlock();
+  return ok;
 }

@@ -25,8 +25,8 @@ static void AppLcdUi_DrawInfoPage(void)
     InfoLine(7,UI_TEXT,"Control: %u Hz | 8 motors",(unsigned)DM_CONTROL_HZ);
     InfoLine(8,UI_TEXT,"Profile: %s",dm_motor_runtime.profile_ready?"READY":"NOT READY");
     InfoLine(9,UI_DIM,"Firmware version = Git tag/revision (+dirty)");
-    InfoLine(10,UI_DIM,"Read only | tap INFO for motor parameters");
-    for(unsigned row=11U;row<14U;row++) InfoLine(row,UI_DIM,"");
+    InfoLine(10,UI_DIM,"Tool settings below | tap SETTINGS again for motors");
+
   } else if(page==1U) {
     InfoLine(0,UI_HEADER,"MOTORS | MCU protocol encoding ranges");
     InfoLine(1,UI_DIM,"PMAX rad | VMAX rad/s | TMAX Nm");
@@ -40,7 +40,7 @@ static void AppLcdUi_DrawInfoPage(void)
         (unsigned)dm_motors[i].id,(unsigned)dm_motors[i].master_id,p,v,t);
     }
     InfoLine(11,UI_DIM,"Ranges above are NOT software safety limits.");
-    InfoLine(12,UI_DIM,"J8: position/current | tap INFO for PD");
+    InfoLine(12,UI_DIM,"J8: position/current | tap SETTINGS for PD");
     InfoLine(13,UI_DIM,"");
   } else {
     InfoLine(0,UI_HEADER,"PD | MCU MIT profile + drive KP_APR");
@@ -62,6 +62,6 @@ static void AppLcdUi_DrawInfoPage(void)
     AppLcdUi_Fixed(kd,sizeof(kd),g.applied[APP_GRAVITY_DAMPING],2U);
     InfoLine(11,UI_TEXT,"Gravity applied: LOCK Kp %s | Kd %s",kp,kd);
     InfoLine(12,UI_DIM,"APR: cached/default; MIT Kp/Kd not POS gains.");
-    InfoLine(13,UI_DIM,dm_control_stats.task_started?"Read only | tap INFO for version":"Waiting for motor startup; profile not loaded");
+    InfoLine(13,UI_DIM,dm_control_stats.task_started?"Read only | tap SETTINGS for version":"Waiting for motor startup; profile not loaded");
   }
 }

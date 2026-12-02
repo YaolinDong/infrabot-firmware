@@ -102,6 +102,8 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     control/app_gravity.c
     control/app_local_control.c
     app/app_panel.c
+    app/app_tool.c
+    control/tool_calibration.c
     control/arm_gravity.cpp
     app/app_uart.c
     app/app_log.c

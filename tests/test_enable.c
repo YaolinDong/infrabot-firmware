@@ -125,15 +125,21 @@ static void run(void)
 
 int main(void)
 {
-  /* The arm alone: J8 gets no frame at all. */
+  /* Neither an enabled arm nor a staged enable can overlap a tool change. */
   reset();
+  assert(AppEnable_BeginToolChange());
+  assert(!AppEnable_Start(DM_ARM_MOTOR_MASK));
+  AppEnable_EndToolChange();
+  /* The arm alone: J8 gets no frame at all. */
   assert(AppEnable_Start(DM_ARM_MOTOR_MASK));
+  assert(!AppEnable_BeginToolChange());
   assert(!AppEnable_Start(DM_GRIPPER_MOTOR_MASK)); /* one sequence at a time */
   run();
   for (unsigned i = 0; i < 7; ++i) {
     assert(dm_motor_runtime.enabled[i] && powered[i] && enables[i] == 1);
     assert(dm_motor_runtime.command_position[i] == dm_motors[i].position); /* rebased: a true hold */
   }
+  assert(!AppEnable_BeginToolChange());
   assert(!dm_motor_runtime.enabled[7] && frames[7] == 0);
   assert(dm_motor_runtime.control_enabled && eth_udp_command.control_mode == DM_ETH_CONTROL_IDLE);
   assert(!AppEnable_Start(DM_ARM_MOTOR_MASK)); /* enabled already: not a new epoch */

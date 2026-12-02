@@ -4,6 +4,10 @@
 #define APP_PERSIST_H
 
 #include <stdint.h>
+#include "tool_calibration.h"
+
+uint8_t AppPersist_LoadTool(ArmToolProfile *tool);
+uint8_t AppPersist_SaveTool(const ArmToolProfile *tool);
 
 /* Load/save the MCU-side calibration marker and arm control profile in the
  * reserved STM32H743 sector.  The motor-side 0xFE zero is still stored by each

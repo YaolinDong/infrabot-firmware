@@ -72,6 +72,10 @@ typedef struct {
 
 void ArmIk_DefaultOptions(ArmIkOptions *options);
 void ArmIk_DefaultMotion(ArmIkMotion *motion);
+/* Set only with control disabled. Geometry drawing stays at the physical flange. */
+void ArmIk_SetTcpOffset(const float offset[3]);
+void ArmIk_FlangePointInLink7(const float point[3], float out[3]);
+void ArmIk_FlangeJacobian(const float q[7], ArmIkPose *pose, float linear[3][7], float angular[3][7]);
 void ArmIk_Forward(const float q[ARM_IK_AXES], ArmIkPose *pose);
 /* Origins of the seven joint frames (points[0..6]) and of the tool flange
  * (points[7]) in the base frame, metres, plus the tool rotation (row-major);

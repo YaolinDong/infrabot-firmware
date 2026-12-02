@@ -58,6 +58,8 @@ app/app_state.c
 app/app_state.h
 app/app_tasks.c
 app/app_tasks.h
+app/app_tool.c
+app/app_tool.h
 app/app_uart.c
 app/app_uart.h
 app/control_services.h
@@ -169,6 +171,8 @@ control/infrabot_ik_mcu.c
 control/infrabot_ik_mcu.h
 control/robot_controller.c
 control/robot_controller.h
+control/tool_calibration.c
+control/tool_calibration.h
 docs/admittance-control.md
 docs/architecture.md
 docs/blocking-motion.md
@@ -301,6 +305,7 @@ tests/test_persist.c
 tests/test_protocol_info.c
 tests/test_safety.c
 tests/test_selfcheck.c
+tests/test_tool_calibration.c
 tests/test_touch_probe.c
 third_party/CMSIS/Device/ST/STM32H7xx/Include/stm32h743xx.h
 third_party/CMSIS/Device/ST/STM32H7xx/Include/stm32h7xx.h
@@ -837,6 +842,7 @@ ui/app_lcd_ui_admittance.inc
 ui/app_lcd_ui_impedance.inc
 ui/app_lcd_ui_info.inc
 ui/app_lcd_ui_small.inc
+ui/app_lcd_ui_tool.inc
 ui/app_lcd_ui_zh.inc
 ui/app_lcd_update.inc
 ui/app_lcd_update_glyphs.inc

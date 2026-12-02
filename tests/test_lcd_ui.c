@@ -195,6 +195,36 @@ static void save(const char *dir,const char *name) {
   fclose(out);
 
 }
+/* The widget tests exercise touch routing and display. Calibration math and
+ * sampling/commit transitions have their own integration test. */
+static AppToolStatus tool_mock;
+static ArmToolProfile tool_active_mock;
+const AppToolStatus *AppTool_Status(ToolCalibrationKind k) { (void)k;return &tool_mock; }
+const ArmToolProfile *AppTool_Active(void) { return &tool_active_mock; }
+void AppTool_SampleTick(ToolCalibrationKind k) { (void)k; }
+void AppTool_CancelSample(ToolCalibrationKind k) { (void)k; }
+void AppTool_StartSample(ToolCalibrationKind k) { (void)k;tool_mock.state=TOOL_CAPTURING; }
+void AppTool_Solve(ToolCalibrationKind k) { (void)k;tool_mock.state=TOOL_MORE; }
+void AppTool_Reset(ToolCalibrationKind k) { (void)k;tool_mock.state=TOOL_RESET_READY;tool_mock.preview=1; }
+void AppTool_Save(ToolCalibrationKind k) { (void)k;tool_mock.state=TOOL_SAVED; }
+
+static void check_tool_page(ToolCalibrationKind k, const char *dir)
+{
+  assert(tool_open && tool_kind==k);
+  tool_mock=(AppToolStatus){0};
+  ui_touch.touched=0;
+  ToolPage_Frame(0);
+  save(dir, k==TOOL_TCP ? "settings-tcp" : "settings-payload");
+  const unsigned left=(AppLcd_PhysicalWidth()-480U)/2U;
+  ui_touch=(UiTouch){.touched=1,.x=left+140,.y=AppLcd_PhysicalHeight()-22};
+  ToolPage_Frame(0);
+  assert(tool_mock.state==TOOL_MORE);
+  ui_touch.x=left+20;ui_touch.y=18;
+  ToolPage_Frame(0);
+  assert(!tool_open);
+  ui_touch.touched=0;
+}
+
 #ifndef TEST_LCD_43
 static void touch(uint8_t down,uint16_t x,uint16_t y) {
   const uint8_t was=ui_touch.touched;
@@ -375,6 +405,10 @@ static void test_info(const char *dir) {
   unsigned actions_before=actions;
   tap_action(UI_ACT_TAB_INFO);assert(ui_page==UI_PAGE_INFO && ui_detail[ui_page]==0);
   AppLcdUi_DrawInfoPage();save(dir,"lcd-info-about");
+  tap_action(UI_ACT_TOOL_PAYLOAD);check_tool_page(TOOL_PAYLOAD,dir);
+  AppLcdUi_EnterPage();
+  tap_action(UI_ACT_TOOL_TCP);check_tool_page(TOOL_TCP,dir);
+  AppLcdUi_EnterPage();
   assert(strstr(ui_slots[UI_SLOT_DETAIL0+1].text,APP_FIRMWARE_VERSION));
   assert(strstr(ui_slots[UI_SLOT_DETAIL0+4].text,"dong1505lin@gmail.com"));
   tap_action(UI_ACT_TAB_INFO);assert(ui_detail[ui_page]==1);
@@ -811,7 +845,7 @@ static void test_diag_info(const char *dir) {
   assert(find(SA_LANGUAGE,APP_UI_LANGUAGE_EN) && find(SA_LANGUAGE,APP_UI_LANGUAGE_ZH));
   view(1);
   assert(screen_has(APP_FIRMWARE_VERSION) && screen_has("dong1505lin@gmail.com"));
-  assert(screen_has("the language is saved in flash"));
+  assert(screen_has("Language and tool calibration are saved in flash"));
   shot(dir,"lcd43-info");
   view(2);for(unsigned i=0;i<8;i++){dm_motors[i].id=i+1;dm_motors[i].master_id=i+17;}frame();
   assert(screen_has("DM8009P-1  ") && screen_has("08/18"));
@@ -823,6 +857,10 @@ static void test_diag_info(const char *dir) {
   eth_udp_command.motor_mode[1]=DM_ETH_MODE_POS_VEL;frame();
   assert(screen_has("123.45") && screen_has("POS/VEL") && screen_has("POS/CUR"));
   shot(dir,"lcd43-info-pd");
+  view(4);tap(SA_TOOL,TOOL_PAYLOAD);check_tool_page(TOOL_PAYLOAD,dir);
+  AppLcdUi_EnterPage();frame();
+  tap(SA_TOOL,TOOL_TCP);check_tool_page(TOOL_TCP,dir);
+  AppLcdUi_EnterPage();frame();view(3);
   const unsigned count=actions;tap_xy(200,160);assert(actions==count);
   tap(SA_BACK,0);
 }

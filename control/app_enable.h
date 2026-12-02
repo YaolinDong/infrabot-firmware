@@ -23,6 +23,8 @@ uint8_t AppEnable_Start(uint32_t mask);
 uint8_t AppEnable_Step(void);
 void AppEnable_HoldFrames(void);
 uint8_t AppEnable_InProgress(void);
+uint8_t AppEnable_BeginToolChange(void);
+void AppEnable_EndToolChange(void);
 /* Explicit STOP during staged enable: cancel remaining steps and hold the
  * drives already powered. Never withdraw torque from an enabled drive. */
 void AppEnable_CancelAndHold(void);

@@ -10,10 +10,10 @@
   HAL 的 HBP/VBP 不含同步，分别填 39/8。老版可用兼容例程时序，见下面的宏。
 - 5 寸保留 27 MHz、总周期 887×519（约 58.65 Hz）和原引脚、极性。
 - 两种屏的接线相同，LTDC 层 0 使用 RGB565，物理显存位于核心板 SDRAM 的 `0xD0000000`。
-- 4.3 寸使用专用 **480×272 原生布局**（`app_lcd_ui_small.inc`），8×16 点阵字体逐像素绘制，不缩小、不插值；切换成简体中文后汉字是 16×16 的 4 bit 抗锯齿字形（占两个字符宽）。5 寸保持原来的 800×480 英文布局（标签式导航，下文 HOME/IMPED/INFO 等说明指 5 寸）。
+- 4.3 寸使用专用 **480×272 原生布局**（`app_lcd_ui_small.inc`），8×16 点阵字体逐像素绘制，不缩小、不插值；切换成简体中文后汉字是 16×16 的 4 bit 抗锯齿字形（占两个字符宽）。5 寸使用 800×480 英文布局（标签式导航，下文 HOME/IMPED/SETTINGS 等说明指 5 寸）。
 - **主菜单**：开机进入。10 个磁贴写全名，下行是实时状态：Arm & Joints、3D View、Gravity Compensation、Network、Joint Impedance、Cartesian Impedance、Joint Admittance、Cartesian Admittance、Diagnostics、Settings。正在运行的模式磁贴变绿（如 `FREE active`），出问题的变橙（如 `STOP: STREAM_LOST`、`link DOWN`、CAN 错误）。
-- **顶栏每页相同**：子页面左上角 `<` 返回主菜单（只有两层），然后是页面全名；右侧是控制器状态色块、一个健康词和 **STOP**。STOP 每页都在最右上角，离返回键最远。健康词正常为绿色 `OK`，否则写出最严重的问题（`NO ARM`、`BUS-OFF`、`DRV ERR`、`PC LOST`、`MISSED`、`CAN ERR`、`FB LOST`），前面的圆点兼作 1 Hz 心跳。
-- **页内切换条**代替“再点一次标签翻页”：3D（MODEL/RENDER）、Gravity（CONTROL/DETAILS）、Network（EDIT/STATUS）、Cartesian Impedance（PARAMS/LIVE）、Joint Admittance（PARAMS/SHARED/LIVE）、Cartesian Admittance（PARAMS/SHARED/ELBOW/LIVE）、Settings（LANGUAGE/ABOUT/MOTORS/PD）。
+- **顶栏每页相同**：子页面左上角 `<` 返回主菜单，然后是页面全名；右侧是控制器状态色块、一个健康词和 **STOP**。STOP 每页都在最右上角，离返回键最远。健康词正常为绿色 `OK`，否则写出最严重的问题（`NO ARM`、`BUS-OFF`、`DRV ERR`、`PC LOST`、`MISSED`、`CAN ERR`、`FB LOST`），前面的圆点兼作 1 Hz 心跳。
+- **页内切换条**代替“再点一次标签翻页”：3D（MODEL/RENDER）、Gravity（CONTROL/DETAILS）、Network（EDIT/STATUS）、Cartesian Impedance（PARAMS/LIVE）、Joint Admittance（PARAMS/SHARED/LIVE）、Cartesian Admittance（PARAMS/SHARED/ELBOW/LIVE）、Settings（LANGUAGE/ABOUT/MOTORS/PD/TOOLS）。
 - **Arm & Joints**：ENABLE ARM / DISABLE ARM / RESUME，一行状态（等待上电、拒绝原因、受控停止原因和阶段），8 关节表（使能点、q、cmd、力矩、MOS 温度、状态：正常 `OK`，驱动故障红色、力矩到限橙色、无反馈灰色），TCP XYZ（mm）和 RPY（deg）。
 - **四个柔顺模式各一页**：ENTER 按钮按 MCU 实际状态变色：未进入时**蓝色**（点它开启该模式），已请求等待确认或过渡中**琥珀色**（WAITING / RAMP），运行中**绿色**（ACTIVE）；重力补偿页的 FREE / LOCK 同样。拒绝时状态行橙色给出原因。左侧是本模式自己的参数列表：点一行选中，下方滑条调值（拖动期间锁定，不会误触返回或 STOP），显示生效值和范围；右侧是 J1–J7 力矩（阻抗：FF/Drive，导纳：Ext/PD）。导纳的静摩擦比、摩擦 beta、驱动增益和偏置学习是两种导纳**共用**的同一组 RAM 参数，两页的 SHARED 都能改，并标注 `shared`；阻尼比 zeta 同样共用。
 - **Diagnostics**：控制（频率、丢拍、最大周期、模型计算耗时、停止原因）、CAN（收发、txerr、错误事件、TEC/REC、被动/总线关闭）、网络（链路、PC 指令/遥测、非法包、PC 地址）、显示（触摸芯片、坐标、I2C 错误、帧耗时）。原 HOME 2/2 的内容都在这里。
@@ -37,7 +37,7 @@ GT911/GT9157/GT615 读取 `0x8048`；连续两次读数一致且范围是 480×2
 串口示例：`LCD: touch GT1158 range=480x272; panel=4.3in source=touch-config`，随后显示
 `LCD: 4.3in 480x272 ... pclk=9MHz`。探测失败会打印 `FALLBACK (not detected)`；这时可修改强制型号。
 未知/不匹配的触摸范围会禁止触摸操作，避免错误坐标触发运动按钮，板载按键与 PC 功能照常运行。
-5 寸顶部导航新增 `INFO`：点击进入，继续点击同一标签在三页间循环（4.3 寸在主菜单的 Settings 页，用页内切换条）。`INFO 1/3` 显示 MCU 固件版本、编译时间、作者 YaolinDong、邮箱 dong1505lin@gmail.com、屏幕/控制频率及配置就绪状态；`INFO 2/3` 显示八个电机的型号、CAN ID / Master ID 和 PMAX/VMAX/TMAX 协议编码范围（不是软件安全限值）；`INFO 3/3` 显示 MCU 当前 MIT Kp/Kd、驱动模式、缓存/默认的 KP_APR，以及重力模式已应用的参数。电机启动未完成时 PD 数值显示 `--`。INFO 为只读页面，不发起 CAN 参数查询或写入；位置速度模式的电机内部 PD 与表中的 MCU MIT 参数不是同一组。
+5 寸顶部导航的 `SETTINGS` 包含工具标定和板卡信息：点击进入，继续点击同一标签在三页间循环（4.3 寸在主菜单的 Settings 页，用页内切换条）。第一页 显示 MCU 固件版本、编译时间、作者 YaolinDong、邮箱 dong1505lin@gmail.com、屏幕/控制频率及配置就绪状态；第二页 显示八个电机的型号、CAN ID / Master ID 和 PMAX/VMAX/TMAX 协议编码范围（不是软件安全限值）；第三页 显示 MCU 当前 MIT Kp/Kd、驱动模式、缓存/默认的 KP_APR，以及重力模式已应用的参数。电机启动未完成时 PD 数值显示 `--`。其中板卡、电机和 PD 信息为只读页面，不发起 CAN 参数查询或写入；位置速度模式的电机内部 PD 与表中的 MCU MIT 参数不是同一组。
 
 固件版本由每次构建运行的 `cmake/GenerateBuildInfo.cmake` 从 Git 标签/提交号生成，存在已跟踪源码修改时带 `-dirty`；无 Git 元数据时显示 `unknown`。
 
@@ -166,6 +166,17 @@ M1/M2：DM8009P
 M3/M4：DM4340P
 M5/M6/M7/M8：DM4310（M8 为夹爪）
 ```
+
+## 工具负载辨识与 TCP 标定
+
+4.3 寸从 **设置 → 工具** 进入，5 寸从顶部 **SETTINGS** 进入。两个入口分别保存一份当前工具的质量和质心、TCP 位置，坐标系都是模型的 `Link_flange`，默认均为零。工具可以是夹爪、探针或相机。更换工具后由操作者重新标定或重置，J8 在线状态只描述驱动器的连接情况。
+
+1. **负载辨识**。保持基座水平，装好要使用的整套工具。用已有控制方式调整姿态，切到七轴静止保持（IDLE_HOLD）再点 **采点**。采样时工具应悬空，手和支撑物均不对臂施力。选取腕部相对重力方向明显不同的姿态，至少五个。负载质量以 g 显示，质心以 mm 显示。负载采样使用七轴实际反馈力矩和裸臂预测力矩之差。
+2. **TCP 标定**。把工具尖端从不同倾角对准空间中的同一固定点，每次静止保持后采点。建议取 5～8 个姿态，覆盖绕两条不同轴的转动。结果是法兰到工具尖端的三维偏移，工具轴沿用法兰方向。移动夹持点时应固定夹爪开度。
+3. 点 **计算** 后先核对预览和 RMS。负载 RMS 是七轴力矩残差，TCP RMS 是各点到拟合支点的距离。姿态退化、拟合异常会被拒绝。用已知质量的配重或额外腕姿分别复核质量与对点误差。可以返回其他页面调整姿态，已记录的点在同一次开机中保留。
+4. 支撑好机械臂并失能所有驱动，返回同一页面点 **保存**。确认写入后生效，重启也会恢复。**重置** 清空当前页面样本并预览零值，只有再点保存才恢复该项的裸法兰参数。另一项参数独立保存。工具保存采用追加写入；配置扇区写满时拒绝保存，已有配置继续有效。按原流程保存控制参数时会整理该扇区。
+
+采点窗口要求连续静止约半秒、有有效零位、新鲜反馈且无力矩限幅。标定界面保留 STOP。负载生效于板端重力补偿及使用该项的柔顺模式，板端笛卡尔运动与雅可比使用当前 TCP。上位机自行计算运动学时需约定同一工具点，避免重复加偏移。静态数据只能辨识质量和一阶质量矩。
 
 ## 板载状态灯和按键
 

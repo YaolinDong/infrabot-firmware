@@ -86,15 +86,15 @@ static const char *const small_titles[SP_COUNT] = {
 
 static const uint8_t small_view_count[SP_COUNT] = {
   [SP_3D] = 2U, [SP_GRAVITY] = 2U, [SP_NETWORK] = 2U, [SP_CART_IMP] = 2U,
-  [SP_JOINT_ADM] = 3U, [SP_CART_ADM] = 4U, [SP_SETTINGS] = 4U};
-static const char *const small_view_names[SP_COUNT][4] = {
+  [SP_JOINT_ADM] = 3U, [SP_CART_ADM] = 4U, [SP_SETTINGS] = 5U};
+static const char *const small_view_names[SP_COUNT][5] = {
   [SP_3D] = {"MODEL", "RENDER"},
   [SP_GRAVITY] = {"CONTROL", "DETAILS"},
   [SP_NETWORK] = {"EDIT", "STATUS"},
   [SP_CART_IMP] = {"PARAMS", "LIVE"},
   [SP_JOINT_ADM] = {"PARAMS", "SHARED", "LIVE"},
   [SP_CART_ADM] = {"PARAMS", "SHARED", "ELBOW", "LIVE"},
-  [SP_SETTINGS] = {"LANGUAGE", "ABOUT", "MOTORS", "PD"}};
+  [SP_SETTINGS] = {"LANGUAGE", "ABOUT", "MOTORS", "PD", "TOOLS"}};
 
 /* Menu tiles in display order: two columns, five rows. */
 static const uint8_t small_menu_pages[10] = {
@@ -114,7 +114,7 @@ static const uint8_t small_enter_action[SP_COUNT] = {
 typedef enum
 {
   SA_NONE, SA_BACK, SA_STOP, SA_TILE, SA_VIEW, SA_ENABLE, SA_DISABLE, SA_RESUME,
-  SA_ENTER, SA_FREE, SA_LOCK, SA_BIAS, SA_VIEW3D, SA_KEY, SA_LANGUAGE
+  SA_ENTER, SA_FREE, SA_LOCK, SA_BIAS, SA_VIEW3D, SA_KEY, SA_LANGUAGE, SA_TOOL
 } SmallAction;
 
 typedef struct
@@ -1446,6 +1446,13 @@ static void SmallUi_DrawLanguage(uint8_t enter)
 static void SmallUi_DrawSettings(uint8_t enter)
 {
   if (enter) SmallUi_Card(4U, 72U, 472U, 196U, NULL);
+  if (small_ui.view == 4U) {
+    if (enter) {
+      SmallUi_PutButton(12, 100, 220, 52, SA_TOOL, TOOL_PAYLOAD, TR("Payload ID"), S_BUTTON, S_TEXT);
+      SmallUi_PutButton(248, 100, 220, 52, SA_TOOL, TOOL_TCP, TR("TCP calibration"), S_BUTTON, S_TEXT);
+    }
+    return;
+  }
   if (small_ui.view == 0U) { SmallUi_DrawLanguage(enter); return; }
   if (small_ui.view == 1U)
   {
@@ -1460,7 +1467,7 @@ static void SmallUi_DrawSettings(uint8_t enter)
     SmallUi_InfoLine(7U, dm_motor_runtime.profile_ready ? S_TEXT : S_ORANGE, TR("Profile %s"),
                      dm_motor_runtime.profile_ready ? TR("READY") : TR("NOT READY"));
     SmallUi_InfoLine(8U, S_DIM, TR("Firmware version = Git tag/revision (+dirty)"));
-    SmallUi_InfoLine(9U, S_DIM, TR("Parameters are RAM only; the language is saved in flash"));
+    SmallUi_InfoLine(9U, S_DIM, TR("Language and tool calibration are saved in flash"));
     SmallUi_InfoLine(10U, S_DIM, TR("Read only page"));
     SmallUi_InfoLine(11U, S_DIM, "");
     return;
@@ -1602,6 +1609,7 @@ static uint8_t SmallUi_Press(uint8_t i)
     case SA_LOCK:    AppLocalControl_Request(APP_LOCAL_LOCK); break;
     case SA_BIAS:    AppAdmittance_SetBiasLearning(!AppAdmittance_BiasLearning()); break;
     case SA_VIEW3D:  AppLcd3d_SetView((AppLcd3dView)b.arg); break;
+    case SA_TOOL: OpenTool((ToolCalibrationKind)b.arg); break;
     case SA_LANGUAGE:
       if (SmallUi_SetLanguage(b.arg)) return 1U;
       break;

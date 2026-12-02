@@ -12,6 +12,7 @@
 #include "app_lcd_mesh.h"
 #include "app_lcd_schedule.h"
 #include "app_persist.h"
+#include "app_tool.h"
 #include "app_safety.h"
 #include "app_gravity.h"
 #include "app_impedance.h"
@@ -180,7 +181,7 @@ typedef enum
   UI_ACT_VIEW_TOP,
   UI_ACT_TAB_GRAVITY, UI_ACT_GRAV_FREE, UI_ACT_GRAV_LOCK, UI_ACT_GRAV_STOP,
   UI_ACT_GRAV_JOINT_IMP, UI_ACT_GRAV_CART_IMP,
-  UI_ACT_ENABLE, UI_ACT_DISABLE, UI_ACT_STOP, UI_ACT_RESUME, UI_ACT_TAB_INFO, UI_ACT_TAB_IMPEDANCE, UI_ACT_TAB_ADMITTANCE, UI_ACT_ADM_JOINT,UI_ACT_ADM_CART,UI_ACT_ADM_BIAS
+  UI_ACT_ENABLE, UI_ACT_DISABLE, UI_ACT_STOP, UI_ACT_RESUME, UI_ACT_TAB_INFO, UI_ACT_TAB_IMPEDANCE, UI_ACT_TAB_ADMITTANCE, UI_ACT_ADM_JOINT,UI_ACT_ADM_CART,UI_ACT_ADM_BIAS,UI_ACT_TOOL_PAYLOAD,UI_ACT_TOOL_TCP
 } UiAction;
 
 typedef struct
@@ -231,7 +232,9 @@ static const UiButton ui_buttons_large[] = {
   {UI_KEY_X, (uint16_t)(UI_KEY_Y + 5U * (UI_KEY_H + UI_KEY_GAP)),
    (uint16_t)(3U * UI_KEY_W + 2U * UI_KEY_GAP), UI_KEY_H, "SAVE & APPLY", UI_PAGE_NETWORK,
    UI_ACT_SAVE, UI_BUTTON_GO},
-  {464U,4U,68U,40U,"INFO",UI_PAGE_COUNT,UI_ACT_TAB_INFO,UI_TAB},
+  {464U,4U,68U,40U,"SETTINGS",UI_PAGE_COUNT,UI_ACT_TAB_INFO,UI_TAB},
+  {16,395,220,46,"Payload ID",UI_PAGE_INFO,UI_ACT_TOOL_PAYLOAD,UI_BUTTON},
+  {252,395,220,46,"TCP calibration",UI_PAGE_INFO,UI_ACT_TOOL_TCP,UI_BUTTON},
   {16,100,220,44,"JOINT IMP",UI_PAGE_IMPEDANCE,UI_ACT_GRAV_JOINT_IMP,UI_BUTTON},
   {252,100,220,44,"CART IMP",UI_PAGE_IMPEDANCE,UI_ACT_GRAV_CART_IMP,UI_BUTTON},
   {368,4,88,40,"IMPED",UI_PAGE_COUNT,UI_ACT_TAB_IMPEDANCE,UI_TAB},
@@ -495,8 +498,8 @@ static void AppLcdUi_DrawButton(uint8_t index, uint8_t pressed)
   char tab_label[20];
   const char *label=b->label;
   if(b->action==UI_ACT_ADM_BIAS)label=AppAdmittance_BiasLearning()?"Bias learn: ON":"Bias learn: OFF";
-  if((ui_page==UI_PAGE_INFO || ui_page==UI_PAGE_IMPEDANCE || ui_page==UI_PAGE_ADMITTANCE) && active_tab) {
-    snprintf(tab_label,sizeof(tab_label),"%s %u/%u",b->label,(unsigned)ui_detail[ui_page]+1U,ui_page==UI_PAGE_INFO?3U:ui_page==UI_PAGE_IMPEDANCE?5U:ui_page==UI_PAGE_ADMITTANCE?7U:2U);
+  if((ui_page==UI_PAGE_IMPEDANCE || ui_page==UI_PAGE_ADMITTANCE) && active_tab) {
+    snprintf(tab_label,sizeof(tab_label),"%s %u/%u",b->label,(unsigned)ui_detail[ui_page]+1U,ui_page==UI_PAGE_IMPEDANCE?5U:7U);
     label=tab_label;
   }
   if(b->action==UI_ACT_GRAV_JOINT_IMP || b->action==UI_ACT_GRAV_CART_IMP) {
@@ -530,6 +533,8 @@ static void AppLcdUi_DrawButton(uint8_t index, uint8_t pressed)
 
 static uint8_t AppLcdUi_ButtonVisible(uint8_t index)
 {
+  if (ui_buttons[index].action == UI_ACT_TOOL_PAYLOAD || ui_buttons[index].action == UI_ACT_TOOL_TCP)
+    return ui_page == UI_PAGE_INFO && ui_detail[ui_page] == 0;
   if(ui_buttons[index].action==UI_ACT_ADM_BIAS)return ui_page==UI_PAGE_ADMITTANCE && ui_detail[ui_page]==3;
   if(ui_buttons[index].page==UI_PAGE_COUNT) return 1U;
   return ui_buttons[index].page==ui_page;
@@ -1099,7 +1104,15 @@ static void AppLcdUi_DrawGravityPage(void)
 #include "app_lcd_ui_info.inc"
 #include "app_lcd_ui_impedance.inc"
 #include "app_lcd_ui_admittance.inc"
+static uint8_t tool_open, tool_redraw;
+static ToolCalibrationKind tool_kind;
+static void OpenTool(ToolCalibrationKind kind)
+{
+  tool_kind = kind;
+  tool_open = tool_redraw = 1;
+}
 #include "app_lcd_ui_small.inc"
+#include "app_lcd_ui_tool.inc"
 
 /* ---- Touch ------------------------------------------------------------- */
 
@@ -1197,7 +1210,9 @@ static uint8_t AppLcdUi_HandleTouch(uint8_t was_touched)
     }
     ui_pressed = hit;
     AppLcdUi_DrawButton(hit, 1U);
-    if (ui_page == UI_PAGE_3D) AppLcdUi_3dAction(button->action);
+    if (button->action == UI_ACT_TOOL_PAYLOAD || button->action == UI_ACT_TOOL_TCP)
+      OpenTool(button->action == UI_ACT_TOOL_TCP ? TOOL_TCP : TOOL_PAYLOAD);
+    else if (ui_page == UI_PAGE_3D) AppLcdUi_3dAction(button->action);
     else if (ui_page == UI_PAGE_GRAVITY || ui_page == UI_PAGE_IMPEDANCE || ui_page==UI_PAGE_ADMITTANCE) {
       if(button->action==UI_ACT_GRAV_FREE) AppLocalControl_Request(APP_LOCAL_FREE);
       else if(button->action==UI_ACT_GRAV_LOCK) AppLocalControl_Request(APP_LOCAL_LOCK);
@@ -1305,8 +1320,21 @@ static void AppLcdUi_Task(void *argument)
     frames++;
 
 #ifdef FW_NETBOOT_APP
-    if(UpdateModal(was_touched,&enter_page))continue;
+    if(UpdateModal(was_touched,&enter_page)) {
+      if (tool_open) { AppTool_CancelSample(tool_kind); tool_redraw = 1; }
+      continue;
+    }
 #endif
+    if (tool_open) {
+      ToolPage_Frame(was_touched);
+      if (!tool_open) {
+        enter_page = 1;
+        ui_pressed = UI_NO_BUTTON;
+        ui_slots[UI_SLOT_STATUS].valid = 0;
+        AppLcd_FillRect(0, 0, AppLcd_PhysicalWidth(), UI_NAV_H, UI_BG);
+      }
+      continue;
+    }
     if (AppLcdUi_HandleTouch(was_touched)) enter_page = 1U;
     if (enter_page)
     {

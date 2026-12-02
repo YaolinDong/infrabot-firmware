@@ -47,7 +47,16 @@ extern "C" int ArmGravity_EvaluateTuned(const float q[7],const float dq[7],float
                                          float deadband,float torque[7],float twist[6]) {
   return ArmGravity_EvaluateParts(q,dq,friction_scale,deadband,torque,twist,nullptr);
 }
-extern "C" int ArmGravity_EvaluateParts(const float q[7],const float dq[7],float friction_scale,
+static float tool_mass;
+static V tool_com, tool_tcp = k_tcp;
+extern "C" void ArmGravity_SetTool(float mass, const float com_link7[3], const float tcp_link7[3])
+{
+  tool_mass = mass;
+  tool_com = {com_link7[0], com_link7[1], com_link7[2]};
+  tool_tcp = {tcp_link7[0], tcp_link7[1], tcp_link7[2]};
+}
+
+static int evaluate(bool with_tool, const float q[7],const float dq[7],float friction_scale,
                                          float deadband,float torque[7],float twist[6],float friction[7]) {
   if(!q || !dq || !torque || !std::isfinite(friction_scale) || friction_scale<0 || friction_scale>1) return 0;
   if(!std::isfinite(deadband) || deadband<.02f || deadband>.5f) return 0;
@@ -66,6 +75,10 @@ extern "C" int ArmGravity_EvaluateParts(const float q[7],const float dq[7],float
     moments[i]=cross(mul(world,l.first),acceleration);
   }
   V force{0,0,0},moment{0,0,0};
+  if (with_tool && tool_mass > 0.f) {
+    force = scale(acceleration, tool_mass);
+    moment = cross(mul(world, tool_com), force);
+  }
   for(int i=6;i>=0;--i) {
     if(i<6) moment=add(moment,cross(sub(origins[i+1],origins[i]),force));
     moment=add(moment,moments[i]); force=add(force,forces[i]);
@@ -83,7 +96,7 @@ extern "C" int ArmGravity_EvaluateParts(const float q[7],const float dq[7],float
     if(friction) friction[i]=friction_tau;
   }
   if(twist) {
-    const V tcp=add(position,mul(world,k_tcp));
+    const V tcp=add(position,mul(world,with_tool ? tool_tcp : k_tcp));
     V v{0,0,0},w{0,0,0};
     for(unsigned i=0;i<7;++i) {
       w=add(w,scale(axes[i],dq[i]));
@@ -92,4 +105,16 @@ extern "C" int ArmGravity_EvaluateParts(const float q[7],const float dq[7],float
     twist[0]=v.x;twist[1]=v.y;twist[2]=v.z;twist[3]=w.x;twist[4]=w.y;twist[5]=w.z;
   }
   return 1;
+}
+
+extern "C" int ArmGravity_EvaluateParts(const float q[7], const float dq[7], float scale,
+                                         float deadband, float tau[7], float twist[6], float friction[7])
+{
+  return evaluate(true, q, dq, scale, deadband, tau, twist, friction);
+}
+
+extern "C" int ArmGravity_BareStatic(const float q[7], float tau[7])
+{
+  const float zero[7] = {};
+  return evaluate(false, q, zero, 0.f, .15f, tau, nullptr, nullptr);
 }

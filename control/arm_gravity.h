@@ -7,6 +7,8 @@
 extern "C" {
 #endif
 #define ARM_GRAVITY_AXES 7
+void ArmGravity_SetTool(float mass, const float com_link7[3], const float tcp_link7[3]);
+int ArmGravity_BareStatic(const float q[7], float torque[7]);
 /* Pure, allocation-free joint-frame model. torque includes gravity, the
  * identified H7C v1 offset/spring terms, optional velocity friction and the 20 Nm/rad wall.
  * twist = base-frame TCP linear/angular velocity (m/s, rad/s), may be NULL. */

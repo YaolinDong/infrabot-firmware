@@ -1104,11 +1104,12 @@ static void AppLcdUi_DrawGravityPage(void)
 #include "app_lcd_ui_info.inc"
 #include "app_lcd_ui_impedance.inc"
 #include "app_lcd_ui_admittance.inc"
-static uint8_t tool_open, tool_redraw;
+static uint8_t tool_open, tool_redraw, tool_guide_requested;
 static ToolCalibrationKind tool_kind;
 static void OpenTool(ToolCalibrationKind kind)
 {
   tool_kind = kind;
+  tool_guide_requested = 0;
   tool_open = tool_redraw = 1;
 }
 #include "app_lcd_ui_small.inc"

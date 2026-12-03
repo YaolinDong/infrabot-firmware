@@ -36,6 +36,7 @@ EXTERNAL = [
     ('app/app_tasks.c', 'AppTasks_MotorStateName'),
     ('ui/app_lcd_ui.c', 'AppLcdUi_StopReasonName'),
     ('ui/app_lcd_ui.c', 'ComplianceState'),
+    ('ui/app_lcd_ui_tool.inc', 'ToolPage_Hint'),
     ('ui/app_lcd_ui.c', 'AppLcdUi_NetSave'),
     ('ui/app_lcd_ui.c', 'AppLcdUi_NetAction'),
     ('ui/app_lcd_ui_small.inc', 'SmallUi_StateName'),
@@ -76,7 +77,8 @@ def main():
     duplicates = sorted({k for k in keys if keys.count(k) > 1})
     if duplicates:
         sys.exit(f'duplicate English keys: {duplicates}')
-    used = set(re.findall(r'\bTR\(' + STRING + r'\)', LAYOUT.read_text(encoding='utf-8')))
+    layouts = (LAYOUT, ROOT / 'ui/app_lcd_ui_tool.inc')
+    used = {s for layout in layouts for s in re.findall(r'\bTR\(' + STRING + r'\)', layout.read_text(encoding='utf-8'))}
     for path, name in EXTERNAL:
         used |= function_strings(path, name) - UNTRANSLATED
     used |= {f'{field} is not a valid a.b.c.d address' for field in ('IP', 'MASK', 'GATEWAY')}

@@ -72,12 +72,19 @@ int main(void) {
   dm_motor_runtime.control_enabled=1; enabling=0;
   advance(1); assert(local_status().state==APP_LOCAL_ENABLED && !dm_motor_runtime.enabled[7]);
   assert(AppSafety_LocalHold());
-  action(APP_LOCAL_FREE); assert(local_status().result==0);
+  action(APP_LOCAL_TOOL_FREE); assert(local_status().result==0);
   advance(1100); assert(eth_udp_command.control_mode==DM_ETH_CONTROL_GRAVITY_FREE);
+  /* Mimic the operator moving J3 by hand, then stopping at the new pose. */
+  const float taught = dm_motors[2].position + .12f;
+  for (unsigned i=0; i<120; ++i) { dm_motors[2].position += .001f; advance(1); }
+  advance(100);
+  assert(eth_udp_command.target_kp[2] == 0.f);
   action(APP_LOCAL_STOP); assert(AppGravity_Recovering());
   action(APP_LOCAL_RESUME); assert(local_status().result==4); /* cannot cut recovery short */
   advance(600); assert(dm_motor_runtime.control_enabled && !AppGravity_Owned());
   assert(!AppSafety_Stopping()); /* no PC required for STOP to settle */
+  assert(eth_udp_command.control_mode == DM_ETH_CONTROL_IDLE && eth_udp_command.target_kp[2] == 50.f);
+  assert(fabsf(dm_motor_runtime.command_position[2]-taught) < 1e-4f && !dm_motor_runtime.enabled[7]);
   float retained[7];
   for(unsigned i=0;i<7;++i) retained[i]=eth_udp_command.target_torque[i];
   action(APP_LOCAL_RESUME); assert(local_status().result==0);
@@ -103,6 +110,12 @@ int main(void) {
   assert(eth_udp_command.control_mode==DM_ETH_CONTROL_IDLE && !AppSafety_Stopping());
   AppSafety_Stop(INFRABOT_STOP_TORQUE_LIMIT,2,0); advance(600);
   action(APP_LOCAL_RESUME); assert(local_status().result==7); /* no silent fault reset */
+  action(APP_LOCAL_TOOL_FREE); assert(local_status().result == INFRABOT_REPLY_NOT_READY);
+  assert(eth_udp_command.control_mode == DM_ETH_CONTROL_IDLE);
+  AppSafety_Clear();
+  AppLocalControl_Request(APP_LOCAL_TOOL_FREE);
+  action(APP_LOCAL_STOP); advance(600);
+  assert(eth_udp_command.control_mode == DM_ETH_CONTROL_IDLE && !AppGravity_Owned());
   AppSafety_Clear();
   const uint8_t imp_modes[]={DM_ETH_CONTROL_JOINT_IMPEDANCE,DM_ETH_CONTROL_CARTESIAN_IMPEDANCE};
   const uint8_t imp_actions[]={APP_LOCAL_JOINT_IMP,APP_LOCAL_CART_IMP};

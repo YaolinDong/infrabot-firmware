@@ -23,6 +23,16 @@ typedef struct
 static const char *const small_language_names[APP_UI_LANGUAGES] = {"English", "简体中文"};
 
 static const SmallTr small_tr[] = {
+  {"Support tool; wait for hand-guide ramp", "继续托住工具，等待进入手拖模式"},
+  {"Waiting for controller", "等待控制器响应"},
+  {"Enable J1-J7 with MIT on the Arm page", "请先在机械臂页面使能七轴，并使用 MIT 模式"},
+  {"Support tool while moving; tap Hold here at the pose", "手拖时托住工具，到位后点“就地保持”"},
+  {"Keep supporting tool until IDLE HOLD", "继续托住工具，等待进入空闲保持"},
+  {"Record at the fixed point; support tool before guiding", "尖端对准同一固定点后采点，手拖前先托住工具"},
+  {"Record hands off; support tool before guiding", "手拖前先托住工具，保持稳定后松手采点"},
+  {"Check arm mode; STOP returns a moving arm to hold", "检查机械臂状态，运动中可点停止回到保持"},
+  {"Hand-guide", "手拖"},
+  {"Hold here", "就地保持"},
   {"Preview", "预览"},
   {"Active", "当前"},
   {"Poses", "位姿"},

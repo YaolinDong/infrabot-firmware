@@ -156,6 +156,17 @@ void AppLocalControl_Process(void)
     const uint8_t cart=(req & (1U<<APP_LOCAL_CART_IMP))!=0U;
     status.action=cart?APP_LOCAL_CART_IMP:APP_LOCAL_JOINT_IMP;
     result(AppControlMode_Switch(cart?DM_ETH_CONTROL_CARTESIAN_IMPEDANCE:DM_ETH_CONTROL_JOINT_IMPEDANCE),APP_LOCAL_RESUMED);
+  } else if (req & (1U << APP_LOCAL_TOOL_FREE)) {
+    /* A calibration tap is valid only from an enabled stationary hold.
+     * Recheck in the motor task: the LCD can be one frame behind a stop. */
+    InfrabotSafetyStatus stop = {0};
+    AppSafety_Report(&stop);
+    status.action = APP_LOCAL_TOOL_FREE;
+    uint8_t code = INFRABOT_REPLY_NOT_READY;
+    if (eth_udp_command.control_mode == DM_ETH_CONTROL_IDLE &&
+        !AppSafety_Stopping() && AppSafety_Resumable(stop.stop_reason))
+      code = AppControlMode_Switch(DM_ETH_CONTROL_GRAVITY_FREE);
+    result(code, APP_LOCAL_RESUMED);
   } else if (req & ((1U<<APP_LOCAL_FREE)|(1U<<APP_LOCAL_LOCK))) {
     const uint8_t lock=(req & (1U<<APP_LOCAL_LOCK))!=0U;
     status.action=lock ? APP_LOCAL_LOCK : APP_LOCAL_FREE;

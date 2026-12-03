@@ -208,21 +208,69 @@ void AppTool_Solve(ToolCalibrationKind k) { (void)k;tool_mock.state=TOOL_MORE; }
 void AppTool_Reset(ToolCalibrationKind k) { (void)k;tool_mock.state=TOOL_RESET_READY;tool_mock.preview=1; }
 void AppTool_Save(ToolCalibrationKind k) { (void)k;tool_mock.state=TOOL_SAVED; }
 
+static void tool_tap(unsigned x, unsigned y)
+{
+  const unsigned left = (AppLcd_PhysicalWidth()-480U)/2U;
+  ui_touch = (UiTouch){.touched=1,.x=left+x,.y=y};
+  ToolPage_Frame(0);
+  ui_touch.touched=0;
+  if (tool_open) ToolPage_Frame(1);
+}
+
 static void check_tool_page(ToolCalibrationKind k, const char *dir)
 {
   assert(tool_open && tool_kind==k);
+  const uint8_t saved_mode = mock_status;
+  const AppLocalControlStatus saved_local = mock_local_control;
+  const unsigned motion_y = AppLcd_PhysicalHeight()-70U;
+  const unsigned action_y = AppLcd_PhysicalHeight()-24U;
+  unsigned before = actions;
+  mock_local_control=(AppLocalControlStatus){0};
   tool_mock=(AppToolStatus){0};
+  mock_status=ROBOT_STATUS_DISABLED;
   ui_touch.touched=0;
+  ToolPage_Frame(0);
+  tool_tap(10,motion_y);                   /* opening/tapping never enables */
+  assert(actions==before);
+  mock_status=ROBOT_STATUS_JOINT_IMPEDANCE;
+  tool_tap(10,motion_y);
+  assert(actions==before);
+  tool_tap(260,motion_y);
+  assert(actions==before+1 && last_action==APP_LOCAL_STOP);
+  ++before;
+  mock_status=ROBOT_STATUS_IDLE_HOLD;
   ToolPage_Frame(0);
   save(dir, k==TOOL_TCP ? "settings-tcp" : "settings-payload");
-  const unsigned left=(AppLcd_PhysicalWidth()-480U)/2U;
-  ui_touch=(UiTouch){.touched=1,.x=left+140,.y=AppLcd_PhysicalHeight()-22};
-  ToolPage_Frame(0);
+  tool_tap(10,motion_y);
+  assert(actions==before+1 && last_action==APP_LOCAL_TOOL_FREE);
+  ++before;
+  mock_local_control.pending_actions = 1U<<APP_LOCAL_TOOL_FREE;
+  tool_tap(10,action_y);
+  assert(tool_mock.state==TOOL_IDLE);
+  mock_local_control.pending_actions = 0;
+  mock_status=ROBOT_STATUS_GRAVITY_FREE;
+  tool_tap(10,action_y);
+  assert(tool_mock.state==TOOL_IDLE);
+  tool_tap(260,motion_y);
+  assert(actions==before+1 && last_action==APP_LOCAL_STOP);
+  ++before;
+  mock_status=ROBOT_STATUS_RECOVERY;
+  tool_tap(10,action_y);
+  assert(tool_mock.state==TOOL_IDLE);
+  mock_status=ROBOT_STATUS_IDLE_HOLD;
+  tool_tap(10,action_y);
+  assert(tool_mock.state==TOOL_CAPTURING);
+  tool_tap(10,motion_y);
+  assert(actions==before);
+  tool_mock.state=TOOL_RECORDED;
+  tool_tap(140,action_y);
   assert(tool_mock.state==TOOL_MORE);
-  ui_touch.x=left+20;ui_touch.y=18;
-  ToolPage_Frame(0);
-  assert(!tool_open);
-  ui_touch.touched=0;
+  tool_tap(10,motion_y);
+  mock_status=ROBOT_STATUS_GRAVITY_FREE;
+  tool_tap(20,18);
+  assert(!tool_open && actions==before+2 && last_action==APP_LOCAL_STOP);
+  mock_local_control=saved_local;
+  mock_status=saved_mode;
 }
 
 #ifndef TEST_LCD_43
@@ -402,7 +450,6 @@ static void test_impedance_confirmation(const char *dir) {
   mock_entry_permille=1000;mock_local_control=(AppLocalControlStatus){0};
 }
 static void test_info(const char *dir) {
-  unsigned actions_before=actions;
   tap_action(UI_ACT_TAB_INFO);assert(ui_page==UI_PAGE_INFO && ui_detail[ui_page]==0);
   AppLcdUi_DrawInfoPage();save(dir,"lcd-info-about");
   tap_action(UI_ACT_TOOL_PAYLOAD);check_tool_page(TOOL_PAYLOAD,dir);
@@ -431,6 +478,7 @@ static void test_info(const char *dir) {
   assert(strstr(ui_slots[UI_SLOT_DETAIL0+10].text,"POS/CUR"));
   eth_udp_command.target_kp[0]=99.5f;AppLcdUi_DrawInfoPage();
   assert(strstr(ui_slots[UI_SLOT_DETAIL0+3].text,"99.50"));
+  const unsigned actions_before=actions;
   touch(1,200,140);touch(0,200,140);assert(actions==actions_before);
   tap_action(UI_ACT_TAB_INFO);assert(ui_detail[ui_page]==0);
   tap_action(UI_ACT_TAB_STATUS);assert(ui_page==UI_PAGE_STATUS);

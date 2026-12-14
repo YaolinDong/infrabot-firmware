@@ -5,15 +5,8 @@
 #include <math.h>
 #include <string.h>
 
-/* QR by Givens rotations. Store the upper triangle and transformed RHS;
- * no normal matrix, heap or pose-count dependent solver stack. */
-typedef struct {
-  double upper[6][7];
-  double error2, signal2;
-  unsigned n;
-} ToolFit;
-
-static void add_row(ToolFit *fit, double row[7])
+/* Incremental QR by Givens rotations, without forming normal equations. */
+static void add_row(ToolFitQr *fit, double row[7])
 {
   const unsigned n = fit->n;
   fit->signal2 += row[n] * row[n];
@@ -63,14 +56,13 @@ void ToolProfile_Apply(const ArmToolProfile *p)
   ArmGravity_SetTool(p->mass_kg, com, tcp);
 }
 
-static int pose_rows(ToolCalibrationKind kind, const ToolSample *p, int paired, double rows[7][7])
+static int pose_rows(ToolCalibrationKind kind, const ToolSample *p, double rows[7][7])
 {
   float v[3][7], w[3][7];
   ArmIkPose flange;
   for (unsigned j=0; j<7; ++j) {
     if (!isfinite(p->q[j])) return 0;
-    if (kind==TOOL_PAYLOAD && (!isfinite(p->torque[j]) ||
-        (paired && (!p->paired || !isfinite(p->unloaded[j]))))) return 0;
+    if (kind==TOOL_PAYLOAD && !isfinite(p->torque[j])) return 0;
   }
   ArmIk_FlangeJacobian(p->q,&flange,v,w);
   if (kind==TOOL_TCP) {
@@ -81,56 +73,115 @@ static int pose_rows(ToolCalibrationKind kind, const ToolSample *p, int paired, 
     }
   } else {
     float bare[7];
-    if (!paired && !ArmGravity_BareStatic(p->q,bare)) return 0;
+    if (!ArmGravity_BareStatic(p->q,bare)) return 0;
     for (unsigned j=0; j<7; ++j) {
       rows[j][0]=9.80665*v[2][j];
       for (unsigned k=0; k<3; ++k)
         rows[j][1+k]=9.80665*(w[0][j]*flange.rotation[1][k]-w[1][j]*flange.rotation[0][k]);
-      rows[j][4]=p->torque[j]-(paired?p->unloaded[j]:bare[j]);
+      rows[j][4]=p->torque[j]-bare[j];
     }
   }
   return 1;
 }
 
-ToolFitStatus ToolCalibration_Estimate(ToolCalibrationKind kind, const ToolSample *samples,
-                                       unsigned count, int paired, ArmToolProfile *profile,
-                                       ToolFitReport *report, float *point_errors)
+/* Use the same QR and rank test for the primary and leave-one-joint-out
+ * fits. A row is an axis at a pose, so omit that axis at every pose. */
+static ToolFitStatus solve(ToolCalibrationKind kind, const ToolSample *samples,
+                           unsigned count, unsigned omit, ToolFitWorkspace *work, double x[6])
+{
+  ToolFitQr *fit=&work->fit;
+  *fit = (ToolFitQr){.n = kind == TOOL_TCP ? 6U : 4U};
+  const unsigned axes=kind==TOOL_TCP ? 3 : 7;
+  for (unsigned i=0; i<count; ++i) {
+    memset(work->rows,0,sizeof(work->rows));
+    if (!pose_rows(kind,&samples[i],work->rows)) return TOOL_BAD_FIT;
+    for (unsigned j=0; j<axes; ++j) if (j!=omit) add_row(fit,work->rows[j]);
+  }
+
+  double largest = 0.;
+  for (unsigned j = 0; j < fit->n; ++j) largest = fmax(largest, fabs(fit->upper[j][j]));
+  for (int i = (int)fit->n-1; i >= 0; --i) {
+    const double *r = fit->upper[i];
+    if (fabs(r[i]) <= .01 * largest) return TOOL_POSE_SPREAD;
+    double value = r[fit->n];
+    for (unsigned j = (unsigned)i+1; j < fit->n; ++j) value -= r[j]*x[j];
+    x[i] = value/r[i];
+    if (!isfinite(x[i])) return TOOL_BAD_FIT;
+  }
+  return TOOL_OK;
+}
+
+/* A fixed shoulder or elbow can keep a nearly constant holding bias through
+ * the entire wrist sweep. Half-set fits share that bias. Reject estimates
+ * that depend on a single drive even if their pooled RMS looks good.
+ * Reuse the primary workspace after consuming its residuals. */
+static void check_payload(const ToolSample *samples, unsigned count, double mass,
+                          const double error2[7], ToolFitWorkspace *workspace, ToolFitReport *report)
+{
+  /* H7C screening limits in N m. The wrist has a much smaller torque range. */
+  double worst_ratio=-1.;
+  for (unsigned j=0;j<7;++j) {
+    const double limit=j<4 ? .50 : .15;
+    const double rms=sqrt(error2[j]/count);
+    if (rms/limit>worst_ratio) {
+      worst_ratio=rms/limit;
+      report->rms_joint=(uint8_t)j;
+      report->joint_rms=(float)rms;
+      report->joint_limit=(float)limit;
+    }
+  }
+  if (worst_ratio>1.) report->issues|=TOOL_CHECK_JOINT_RMS;
+
+  /* Allow for absolute measurement noise on smaller loads, but never
+   * accept a change exceeding half the mass. No tool-specific prior. */
+  const double limit=fmin(.5*mass,fmax(.15,.25*mass));
+  report->mass_limit_kg=(float)limit;
+  double max_shift=0.;
+  for (unsigned j=0;j<7;++j) {
+    double alt[6];
+    if (solve(TOOL_PAYLOAD,samples,count,j,workspace,alt)!=TOOL_OK) {
+      report->omitted_joint=(uint8_t)j;
+      report->issues|=TOOL_CHECK_NO_REDUNDANCY;
+      return;
+    }
+    const double shift=fabs(alt[0]-mass);
+    if (shift>max_shift) {
+      max_shift=shift;
+      report->omitted_joint=(uint8_t)j;
+    }
+  }
+  report->mass_shift_kg=(float)max_shift;
+  if (max_shift>limit) report->issues|=TOOL_CHECK_MASS_SHIFT;
+}
+
+ToolFitStatus ToolCalibration_EstimateWithWorkspace(ToolFitWorkspace *work,
+    ToolCalibrationKind kind, const ToolSample *samples, unsigned count,
+    ArmToolProfile *profile, ToolFitReport *report, float *point_errors)
 {
   *report=(ToolFitReport){0};
   if (kind != TOOL_TCP && kind != TOOL_PAYLOAD) return TOOL_BAD_FIT;
   if (count < (kind == TOOL_TCP ? 4U : TOOL_PAYLOAD_MIN) ||
       count > TOOL_SAMPLE_CAPACITY) return TOOL_NEED_POSES;
-  ToolFit fit = {.n = kind == TOOL_TCP ? 6U : 4U};
+  double x[6],joint_error2[7]={0};
   const unsigned axes=kind==TOOL_TCP ? 3 : 7;
-  for (unsigned i=0; i<count; ++i) {
-    double rows[7][7]={0};
-    if (!pose_rows(kind,&samples[i],paired,rows)) return TOOL_BAD_FIT;
-    for (unsigned j=0; j<axes; ++j) add_row(&fit,rows[j]);
-  }
-
-  double largest = 0., x[6] = {0};
-  for (unsigned j = 0; j < fit.n; ++j) largest = fmax(largest, fabs(fit.upper[j][j]));
-  for (int i = (int)fit.n-1; i >= 0; --i) {
-    const double *r = fit.upper[i];
-    if (fabs(r[i]) <= .01 * largest) return TOOL_POSE_SPREAD;
-    double value = r[fit.n];
-    for (unsigned j = (unsigned)i+1; j < fit.n; ++j) value -= r[j]*x[j];
-    x[i] = value/r[i];
-  }
+  const ToolFitStatus result=solve(kind,samples,count,axes,work,x);
+  if (result!=TOOL_OK) return result;
   ArmToolProfile proposed=*profile;
-  report->rms=(float)sqrt(fit.error2/(kind==TOOL_TCP ? count : 7U*count));
+  report->rms=(float)sqrt(work->fit.error2/(kind==TOOL_TCP ? count : 7U*count));
   if (!isfinite(report->rms)) return TOOL_BAD_FIT;
-  report->bare_rms=(float)sqrt(fit.signal2/(axes*count));
+  report->bare_rms=(float)sqrt(work->fit.signal2/(axes*count));
   report->min=INFINITY;
   if (kind==TOOL_TCP)
     for (unsigned j=0;j<3;++j) report->center[j]=(float)x[3+j];
   for (unsigned i=0; i<count; ++i) {
-    double rows[7][7]={0}, sum=0.;
-    if (!pose_rows(kind,&samples[i],paired,rows)) return TOOL_BAD_FIT;
+    double sum=0.;
+    memset(work->rows,0,sizeof(work->rows));
+    if (!pose_rows(kind,&samples[i],work->rows)) return TOOL_BAD_FIT;
     for (unsigned j=0; j<axes; ++j) {
-      double e=-rows[j][fit.n];
-      for (unsigned k=0; k<fit.n; ++k) e+=rows[j][k]*x[k];
+      double e=-work->rows[j][work->fit.n];
+      for (unsigned k=0; k<work->fit.n; ++k) e+=work->rows[j][k]*x[k];
       sum+=e*e;
+      joint_error2[j]+=e*e;
       if (fabs(e)>report->peak_joint_error) {
         report->peak_joint_error=(float)fabs(e);
         report->peak_joint=j;
@@ -148,7 +199,9 @@ ToolFitStatus ToolCalibration_Estimate(ToolCalibrationKind kind, const ToolSampl
     if (report->rms > .005f) return TOOL_BAD_FIT;
     for (unsigned j = 0; j < 3; ++j) proposed.tcp_m[j] = (float)x[j];
   } else {
-    if (x[0] <= 0. || report->rms > .5f || fit.error2 >= .5*fit.signal2) return TOOL_BAD_FIT;
+    if (x[0] <= 0. || report->rms > .5f || work->fit.error2 >= .5*work->fit.signal2) return TOOL_BAD_FIT;
+    check_payload(samples,count,x[0],joint_error2,work,report);
+    if (report->issues) return TOOL_BAD_FIT;
     proposed.mass_kg = (float)x[0];
     for (unsigned j = 0; j < 3; ++j) proposed.com_m[j] = (float)(x[j+1]/x[0]);
   }
@@ -157,30 +210,46 @@ ToolFitStatus ToolCalibration_Estimate(ToolCalibrationKind kind, const ToolSampl
   return TOOL_OK;
 }
 
-float ToolCalibration_PayloadSpread(const float (*q)[7], unsigned count)
+ToolFitStatus ToolCalibration_Estimate(ToolCalibrationKind kind, const ToolSample *samples,
+                                       unsigned count, ArmToolProfile *profile,
+                                       ToolFitReport *report, float *point_errors)
+{
+  ToolFitWorkspace work;
+  return ToolCalibration_EstimateWithWorkspace(&work,kind,samples,count,profile,report,point_errors);
+}
+
+float ToolCalibration_PayloadSpreadWithWorkspace(ToolFitWorkspace *work,
+    const float (*q)[7], unsigned count)
 {
   if (!q || count < TOOL_PAYLOAD_MIN || count > TOOL_SAMPLE_CAPACITY) return 0.f;
-  ToolFit fit = {.n = 4U};
+  ToolFitQr *fit=&work->fit;
+  *fit=(ToolFitQr){.n=4U};
   for (unsigned i=0; i<count; ++i) {
     ToolSample pose = {0};
-    double rows[7][7] = {0};
+    memset(work->rows,0,sizeof(work->rows));
     memcpy(pose.q, q[i], sizeof(pose.q));
-    if (!pose_rows(TOOL_PAYLOAD, &pose, 0, rows)) return 0.f;
-    for (unsigned j=0; j<7; ++j) add_row(&fit, rows[j]);
+    if (!pose_rows(TOOL_PAYLOAD, &pose, work->rows)) return 0.f;
+    for (unsigned j=0; j<7; ++j) add_row(fit, work->rows[j]);
   }
   double largest = 0., smallest = INFINITY;
-  for (unsigned j=0; j<fit.n; ++j) {
-    largest = fmax(largest, fabs(fit.upper[j][j]));
-    smallest = fmin(smallest, fabs(fit.upper[j][j]));
+  for (unsigned j=0; j<fit->n; ++j) {
+    largest = fmax(largest, fabs(fit->upper[j][j]));
+    smallest = fmin(smallest, fabs(fit->upper[j][j]));
   }
   return largest > 0. && isfinite(smallest) ? (float)(smallest/largest) : 0.f;
+}
+
+float ToolCalibration_PayloadSpread(const float (*q)[7], unsigned count)
+{
+  ToolFitWorkspace work;
+  return ToolCalibration_PayloadSpreadWithWorkspace(&work,q,count);
 }
 
 ToolFitStatus ToolCalibration_Fit(ToolCalibrationKind kind, const ToolSample *samples,
                                   unsigned count, ArmToolProfile *profile, float *rms)
 {
   ToolFitReport report;
-  ToolFitStatus code=ToolCalibration_Estimate(kind,samples,count,0,profile,&report,NULL);
+  ToolFitStatus code=ToolCalibration_Estimate(kind,samples,count,profile,&report,NULL);
   *rms=report.rms;
   return code;
 }

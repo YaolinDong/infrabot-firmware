@@ -12,10 +12,10 @@ static const char *const tool_state_text[] = {
   [TOOL_REPEAT]="Wrist angle repeated; change approach",
   [TOOL_VERIFIED]="Independent check complete", [TOOL_DRAFT_READY]="Result copied to draft",
   [TOOL_HOLDING]="Holding the arm, then sampling",
-  [TOOL_AUTO_RUNNING]="Identifying: the wrist moves by itself",
+  [TOOL_AUTO_RUNNING]="Automatic motion",
   [TOOL_AUTO_STOPPED]="Stopped: the arm holds where it is",
   [TOOL_AUTO_REFUSED]="Start from a still IDLE hold",
-  [TOOL_BASELINE_READY]="Unloaded run done: mount the tool"
+  [TOOL_LOADED_HOLD]="Extra feed-forward. Use automatic ID"
 };
 
 static void ToolPage_Row(unsigned y, const char *label, uint16_t color)
@@ -461,57 +461,84 @@ static void ToolPage_PointDetail(ToolWidgets w)
   }
 }
 
-/* One button: the MCU turns the wrist through its poses and fits the load. */
+/* Starting now moves the whole arm, including both transit legs. */
 static void ToolPage_Auto(ToolWidgets w,int ready)
 {
   const AppToolStatus *s=AppTool_Status(TOOL_PAYLOAD);
   const int running=AppTool_AutoActive();
   if(w.paint) {
     char line[90];
-    ToolPage_Row(43,TR("Mount the tool, hold still in IDLE HOLD, tap Start"),UI_HEADER);
-    snprintf(line,sizeof(line),TR("J5-J7 turn through %u poses; keep the tool clear"),(unsigned)TOOL_AUTO_POSES);
+    ToolPage_Row(43,TR("Clear the entire arm path. About 2 min"),UI_HEADER);
+    snprintf(line,sizeof(line),TR("Neutral > %u pose pairs > Neutral > Zero"),(unsigned)TOOL_AUTO_POSES);
     ToolPage_Row(62,line,UI_TEXT);
     if(running) {
-      snprintf(line,sizeof(line),TR("Pose %u / %u"),(unsigned)s->auto_pose+1U,(unsigned)TOOL_AUTO_POSES);
-      ToolPage_Row(81,line,UI_YELLOW);
-    } else if(AppTool_BaselineReady())
-      ToolPage_Row(81,TR("Unloaded baseline ready for this pose"),UI_GREEN);
-    else if(s->state==TOOL_AUTO_STOPPED || s->state==TOOL_AUTO_REFUSED) {
+      const char *stage;
+      const ToolAutoPhase phase=AppTool_AutoPhase();
+      switch (phase) {
+        case TOOL_AUTO_APPROACH: stage=TR("Moving to neutral"); break;
+        case TOOL_AUTO_RETURN: stage=TR("Returning to neutral"); break;
+        case TOOL_AUTO_HOLD: stage=TR("Holding neutral before homing"); break;
+        case TOOL_AUTO_HOME: stage=TR("Returning J1-J7 to zero"); break;
+        default: {
+          const int up=phase==TOOL_AUTO_BELOW || phase==TOOL_AUTO_INCREASING || phase==TOOL_AUTO_SAMPLE_UP;
+          const int sample=phase==TOOL_AUTO_SAMPLE_UP || phase==TOOL_AUTO_SAMPLE_DOWN;
+          const char *step=up ? (sample ? TR("Sampling up") : TR("Approach from below"))
+                              : (sample ? TR("Sampling down") : TR("Approach from above"));
+          snprintf(line,sizeof(line),TR("Pose %u/%u   %s   %u/2"),(unsigned)s->auto_pose+1U,
+                   (unsigned)TOOL_AUTO_POSES,step,up?1U:2U);
+          stage=line;
+          break;
+        }
+      }
+      ToolPage_Row(81,stage,UI_YELLOW);
+    } else if (s->state==TOOL_AUTO_STOPPED && s->auto_result==TOOL_RUN_PAIR) {
+      snprintf(line,sizeof(line),TR("Stopped. J%u approaches disagree"),(unsigned)s->auto_detail);
+      ToolPage_Row(81,line,UI_ORANGE);
+    } else if((s->state==TOOL_AUTO_STOPPED || s->state==TOOL_AUTO_REFUSED) && s->auto_result) {
       static const char *const why[]={"","Stopped by STOP","The controller refused the move",
-        "A move failed; check the arm","The tool did not settle","Pose too close to a limit: move J5/J6",
-        "Use Flange for the unloaded run"};
+        "A move failed; check the arm","The tool did not settle","Check calibration pose and limits"};
       ToolPage_Row(81,TR(s->auto_result<sizeof(why)/sizeof(*why)?why[s->auto_result]:""),UI_ORANGE);
-    }
-    ToolPage_Profile("Draft",142,&AppTool_Draft()->profile);
+    } else if (s->state==TOOL_RESIDUAL && s->quality.valid) {
+      ToolPage_Row(81,TR("Open Results for rejection details"),UI_ORANGE);
+    } else ToolPage_Row(81,TR("Keep tool mounted. Start in IDLE HOLD"),UI_DIM);
+    ToolPage_Row(142,TR("Auto ID uses bare-arm gravity only"),UI_DIM);
   }
   if(running) {
-    if(ToolButton(w,0,100,300,38,TR("Stop"),1)) AppTool_AutoStop();
-  } else if(ToolButton(w,0,100,300,38,TR("Start"),ready)) AppTool_AutoStart(0);
-  if(ToolButton(w,306,100,170,38,TR("Unloaded baseline"),!running)) {tool_edit=TOOL_EDIT_OK;tool_page=TOOL_BASELINE;}
+    if(ToolButton(w,0,100,476,38,TR("Stop"),1)) AppTool_AutoStop();
+  } else if(ToolButton(w,0,100,476,38,TR("Start identification"),ready)) AppTool_AutoStart();
 }
 
-/* Optional: the same poses without the tool, for light loads the arm model
- * cannot resolve.  The arm must not move between the two runs. */
-static void ToolPage_Baseline(ToolWidgets w,int ready)
+/* A refused fit is diagnostic only. Do not show the old draft as the
+ * newly measured mass, or offer a way to save the rejected candidate. */
+static void ToolPage_PayloadRejected(const ToolFitReport *q)
 {
-  if(w.paint) {
-    ToolPage_Row(46,TR("Optional: an unloaded run for light tools"),UI_HEADER);
-    ToolPage_Row(68,TR("1. Hold still here and remove the tool"),UI_TEXT);
-    ToolPage_Row(86,TR("2. Flange becomes active; the wrist runs unloaded"),UI_TEXT);
-    ToolPage_Row(104,TR("3. Mount the tool, do not move the arm, tap Start"),UI_TEXT);
-    ToolPage_Row(124,TR(ToolEditMessage()),UI_YELLOW);
+  char line[96];
+  ToolPage_Row(42,TR("Load rejected. Tool unchanged"),UI_ORANGE);
+  if (q->issues & TOOL_CHECK_JOINT_RMS) {
+    snprintf(line,sizeof(line),TR("J%u RMS %ld mNm (limit %ld)"),q->rms_joint+1U,
+             lroundf(q->joint_rms*1000),lroundf(q->joint_limit*1000));
+    ToolPage_Row(63,line,UI_YELLOW);
+  } else if (q->valid) {
+    snprintf(line,sizeof(line),"RMS mNm %ld -> %ld",lroundf(q->bare_rms*1000),lroundf(q->rms*1000));
+    ToolPage_Row(63,line,UI_TEXT);
   }
-  if(ToolButton(w,8,144,220,36,TR("Cancel"),1)) tool_page=TOOL_AUTO;
-  if(ToolButton(w,240,144,228,36,TR("Tool removed: run"),ready)) {
-    tool_edit=AppTool_Use(TOOL_FLANGE_ID);
-    if(tool_edit==TOOL_EDIT_OK) { AppTool_AutoStart(1); tool_page=TOOL_AUTO; }
+  if (q->issues & TOOL_CHECK_MASS_SHIFT) {
+    snprintf(line,sizeof(line),TR("Omitting J%u shifts mass by %ld g (limit %ld)"),
+             q->omitted_joint+1U,lroundf(q->mass_shift_kg*1000),lroundf(q->mass_limit_kg*1000));
+    ToolPage_Row(84,line,UI_YELLOW);
+  } else if (q->issues & TOOL_CHECK_NO_REDUNDANCY) {
+    snprintf(line,sizeof(line),TR("Cannot identify without J%u"),q->omitted_joint+1U);
+    ToolPage_Row(84,line,UI_YELLOW);
   }
+  ToolPage_Row(105,TR("Samples kept. Review or repeat ID"),UI_TEXT);
 }
 
 static void ToolPage_Result(ToolWidgets w,int ready)
 {
   const AppToolStatus *s=AppTool_Status(tool_kind);
-  if(w.paint) {
+  if(w.paint && tool_kind==TOOL_PAYLOAD && !s->preview) {
+    ToolPage_PayloadRejected(&s->quality);
+  } else if(w.paint) {
     char line[90];
     ToolPage_Profile(s->preview?"Preview":"Draft",42,s->preview?&s->proposed:&AppTool_Draft()->profile);
     if(tool_kind==TOOL_TCP && tool_wizard) {
@@ -529,8 +556,8 @@ static void ToolPage_Result(ToolWidgets w,int ready)
         size_t n=strlen(line);snprintf(line+n,sizeof(line)-n,"   %s %s mm",TR("Check"),c);}
       ToolPage_Row(101,line,UI_YELLOW);
     } else if(s->quality.valid && tool_kind==TOOL_PAYLOAD) {
-      snprintf(line,sizeof(line),"RMS mNm %ld -> %ld   %s",lroundf(s->quality.bare_rms*1000),lroundf(s->rms*1000),
-        s->paired?TR("Paired"):TR("Model"));ToolPage_Row(65,line,UI_TEXT);
+      snprintf(line,sizeof(line),"RMS mNm %ld -> %ld",lroundf(s->quality.bare_rms*1000),lroundf(s->rms*1000));
+      ToolPage_Row(65,line,UI_TEXT);
       snprintf(line,sizeof(line),"max J%u / P%u: %ld mNm",s->quality.peak_joint+1,s->quality.peak_pose+1,
         lroundf(s->quality.peak_joint_error*1000));ToolPage_Row(85,line,UI_YELLOW);
       if(s->split_valid) {snprintf(line,sizeof(line),"%s %ld / %ld g",TR("Half sets"),lroundf(s->half_mass[0]*1000),
@@ -567,6 +594,7 @@ static void ToolPage_Frame(uint8_t was_touched)
   const AppToolStatus *s=AppTool_Status(tool_kind);
   AppToolState before=s->state;
   const uint8_t auto_pose=s->auto_pose;
+  const ToolAutoPhase phase=AppTool_AutoPhase();
   if(press && w.y<40 && (w.x<72 || w.x>=400)) {
     /* Ends a sample, a one-tap record or the automatic routine; the STOP
      * button also stops whatever else moves the arm. */
@@ -580,7 +608,6 @@ static void ToolPage_Frame(uint8_t was_touched)
         case TOOL_DETAIL:tool_first=0;tool_page=TOOL_MANAGER;break;
         case TOOL_KEYBOARD:tool_page=tool_creating==1?TOOL_MANAGER:TOOL_DETAIL;break;
         case TOOL_POINT_DETAIL:tool_page=TOOL_ROWS;break;
-        case TOOL_BASELINE:tool_page=TOOL_AUTO;break;
         case TOOL_ROWS:tool_page=tool_kind==TOOL_PAYLOAD?TOOL_AUTO:TOOL_DETAIL;break;
         case TOOL_METHOD:
           if(tool_wizard) {tool_kind=TOOL_TCP;tool_first=0;tool_page=TOOL_ROWS;}
@@ -593,20 +620,27 @@ static void ToolPage_Frame(uint8_t was_touched)
     tool_redraw=1;w.press=0;
   }
   if(!tool_open) return;
+  /* Consume the displayed Stop button before a dwell can dispatch the
+   * next move or a finished run can replace this page under the finger. */
+  if(w.press && tool_page==TOOL_AUTO && AppTool_AutoActive()) {
+    ToolPage_Auto(w,ready);
+    w.press=0;
+  }
   /* Library changes reach flash as soon as every drive is disabled. */
   const int was_unsaved=AppTool_Unsaved(),was_failed=AppTool_FlashFailed();
   (void)AppTool_Flush();
   AppTool_SampleTick(tool_kind);
   s=AppTool_Status(tool_kind);
-  /* The routine ended with a fit: show it. */
+  /* Show the result or the reason it cannot be used. A STOP stays here. */
   static uint8_t was_running;
   if(tool_page==TOOL_AUTO && (was_running || before==TOOL_AUTO_RUNNING) && !AppTool_AutoActive() &&
-     s->state==TOOL_FIT_READY) {
+     (s->state==TOOL_FIT_READY || s->state==TOOL_RESIDUAL || s->state==TOOL_SPREAD)) {
+    w.press=0;
     tool_page=TOOL_RESULT;
     tool_redraw=1;
   }
   was_running=(uint8_t)AppTool_AutoActive();
-  int changed=tool_previous_count!=s->poses || s->state!=before || s->auto_pose!=auto_pose ||
+  int changed=tool_previous_count!=s->poses || s->state!=before || s->auto_pose!=auto_pose || phase!=AppTool_AutoPhase() ||
               was_unsaved!=AppTool_Unsaved() || was_failed!=AppTool_FlashFailed();
   tool_previous_count=s->poses;
   static uint8_t lastmode;
@@ -637,7 +671,6 @@ static void ToolPage_Frame(uint8_t was_touched)
       case TOOL_COUNT:ToolPage_Count(w);continue;
       case TOOL_METHOD:ToolPage_Method(w);continue;
       case TOOL_POINT_DETAIL:ToolPage_PointDetail(w);continue;
-      case TOOL_BASELINE:ToolPage_Baseline(w,ready);continue;
       default:break;
     }
     const ToolPage page=tool_page;
@@ -660,10 +693,10 @@ static void ToolPage_Frame(uint8_t was_touched)
     if(page==TOOL_AUTO) {
       /* The fitted result, the measured poses, and hand-guided poses. */
       if(ToolButton(w,0,bottom,236,40,TR("Samples"),s->poses>0)) {tool_first=0;tool_page=TOOL_ROWS;}
-      if(ToolButton(w,240,bottom,236,40,TR("Results"),s->preview)) tool_page=TOOL_RESULT;
+      if(ToolButton(w,240,bottom,236,40,TR("Results"),s->preview || s->quality.valid)) tool_page=TOOL_RESULT;
     } else if(page==TOOL_RESULT) {
       if(ToolButton(w,0,bottom,202,40,TR("Samples"),1)) tool_page=TOOL_ROWS;
-      int valid=s->preview && (!s->verified || s->validation_m<=.005f);
+      int valid=s->preview && !s->quality.issues && (!s->verified || s->validation_m<=.005f);
       if(tool_wizard && tool_kind==TOOL_TCP) valid=valid && AppTool_Status(TOOL_ORIENTATION)->preview;
       if(ToolButton(w,208,bottom,268,40,TR("Finish to draft"),valid)) {
         AppTool_Save(tool_kind);

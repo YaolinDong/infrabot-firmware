@@ -14,6 +14,7 @@
 #include "platform.h"
 #include "robot_controller.h"
 #include <math.h>
+#include <stdio.h>
 #include <string.h>
 
 /* One saved summary per settled pose. The LCD task polls independently of the
@@ -26,6 +27,9 @@ typedef struct {
 } Session;
 /* The extra slot is the read-only flange and never owns samples. */
 static Session sessions[TOOL_LIBRARY_SIZE+1];
+/* Only the LCD task enters the solver. Do not put the QR workspace on its
+ * stack along with the Jacobian, libm and preempted floating-point state. */
+static ToolFitWorkspace fit_workspace;
 static const ArmNamedTool flange={.name="Flange"};
 static unsigned editing=TOOL_FLANGE_ID;
 enum WindowUse { RECORD_POINT, CHECK_TCP, AUTO_POINT };
@@ -68,18 +72,31 @@ static struct { AppToolWrite op; unsigned id; ArmNamedTool tool; } queue[TOOL_WR
 static unsigned queued;
 static uint8_t flush_failed, flush_tried;
 
-/* The automatic payload routine, and the unloaded run it can pair with. */
-enum { AUTO_OFF, AUTO_MOVE, AUTO_SAMPLE };
+/* Joint coordinates in radians. The first centre is the H7C MoveIt ready
+ * pose, also used for entry and return. Both halves vary shoulder, elbow
+ * and wrist. J1 rotates about gravity and stays fixed during acquisition. */
+static const float payload_poses[TOOL_AUTO_POSES][7]={
+  /* J1    J2    J3    J4    J5    J6    J7 */
+  {0.f, .70f,   0.f, .80f,  0.f,  0.f,  0.f},
+  {0.f,1.10f,  .40f,1.00f, .40f,-.55f,-.90f},
+  {0.f, .35f, -.40f,1.20f, .40f,-.55f,-.90f},
+  {0.f, .35f, -.40f,1.00f,-.40f,  0.f,  0.f},
+  {0.f, .45f,   0.f, .55f, .40f, .55f, .90f},
+  {0.f, .70f,   0.f, .80f, .40f, .55f, .90f},
+  {0.f,1.10f,   0.f,1.20f,-.40f,  0.f, .90f},
+  {0.f,1.10f,   0.f, .70f,  0.f, .55f,  0.f},
+  {0.f, .35f,  .40f,1.20f,-.40f,  0.f,-.90f},
+  {0.f,1.10f,   0.f, .80f,-.40f,-.55f,-.90f}
+};
+static const float home[7]={0};
+
 static struct {
-  uint8_t phase, empty, paired, pose, attempts, returning;
-  float start[7], target[TOOL_AUTO_POSES][7];
+  ToolAutoPhase phase;
+  uint8_t pose, attempts;
+  float approach_q[7]; /* measured position at the start of the final leg */
+  ToolSample increasing; /* private until the second approach succeeds */
   uint32_t request, motion_id, since, retry_at;
 } run;
-static struct {
-  uint8_t valid;
-  float start[7], target[TOOL_AUTO_POSES][7];
-  ToolSample pose[TOOL_AUTO_POSES];
-} baseline;
 static void auto_tick(void);
 
 void AppTool_Load(void)
@@ -318,7 +335,8 @@ AppToolEdit AppTool_Remove(void)
 static void invalidate(ToolCalibrationKind k)
 {
   AppToolStatus *s=status(k);
-  s->preview=s->verified=s->quality.valid=s->split_valid=s->paired=0;
+  s->preview=s->verified=s->split_valid=0;
+  s->quality=(ToolFitReport){0};
 }
 int AppTool_DeleteSample(ToolCalibrationKind k, unsigned i)
 {
@@ -353,11 +371,28 @@ static void window_begin(enum WindowUse use, unsigned index, unsigned slot)
   window.index=index;
   window.slot=slot;
 }
-/* One poll of the steadiness window: -1 not steady (or not holding), 0 still
- * collecting, 1 *pose holds the window's average. */
+/* A manual IDLE hold can retain the exact feed-forward present at STOP,
+ * even after switching tools. Check the actual command, not the tool name.
+ * Never change holding torque to make a manual sample eligible. */
+static int bare_hold(const float command[7], const float ff[7])
+{
+  int zero=1;
+  for (unsigned j=0;j<7;++j) if (ff[j]!=0.f) zero=0;
+  if (zero) return 1;
+  float bare[7];
+  if (!ArmGravity_BareStatic(command,bare)) return 0;
+  for (unsigned j=0;j<7;++j)
+    if (!isfinite(ff[j]) || fabsf(ff[j]-bare[j])>.02f) return 0;
+  return 1;
+}
+enum { WINDOW_LOADED_HOLD=-2 };
+/* A negative result rejects this window, 0 continues collecting and 1
+ * returns the average in *pose. */
 static int window_step(ToolCalibrationKind k, ToolSample *pose)
 {
   const int automatic=window.use==AUTO_POINT;
+  const int manual_payload=k==TOOL_PAYLOAD && !automatic;
+  float command[7],ff[7];
   AppMotionLocalStatus moving={0};
   if (automatic) AppMotion_LocalStatus(&moving);
   ToolSample sample;
@@ -376,6 +411,10 @@ static int window_step(ToolCalibrationKind k, ToolSample *pose)
     const float sign = DM_MOTOR_DIRECTION(j);
     sample.q[j] = (dm_motors[j].position-dm_motor_runtime.zero_offset[j])*sign;
     sample.torque[j] = dm_motors[j].torque*sign;
+    if (manual_payload) {
+      command[j]=(dm_motor_runtime.command_position[j]-dm_motor_runtime.zero_offset[j])*sign;
+      ff[j]=dm_motor_runtime.stopped[j] ? 0.f : eth_udp_command.target_torque[j];
+    }
     counts[j] = dm_motors[j].feedback_count;
     fresh &= counts[j] != window.previous_count[j];
     valid &= dm_motor_runtime.enabled[j] && dm_motors[j].state == 1 &&
@@ -386,18 +425,24 @@ static int window_step(ToolCalibrationKind k, ToolSample *pose)
   platform_exit_critical();
 
   if (!valid || now-window.start_ms > 2000U || (window.n && now-window.last_ms > 100U)) return -1;
+  if (manual_payload && !bare_hold(command,ff)) return WINDOW_LOADED_HOLD;
   if (!fresh) return 0;
+  /* The retry delay cannot count towards continuous time at rest. */
+  if (automatic && !window.n) window.start_ms = now;
   window.last_ms = now;
   for (unsigned j = 0; j < 7; ++j) {
     if (k == TOOL_PAYLOAD && (sample.q[j] < ArmGravity_Lower()[j] ||
                               sample.q[j] > ArmGravity_Upper()[j])) return -1;
+    if (automatic && fabsf(sample.q[j]-payload_poses[window.index][j])>.05f)
+      return -1;
     if (!window.n) window.anchor[j] = sample.q[j];
     if (fabsf(sample.q[j] - window.anchor[j]) > .005f) return -1;
     window.previous_count[j] = counts[j];
     window.sum.q[j] += sample.q[j];
     window.sum.torque[j] += sample.torque[j];
   }
-  if (++window.n < 12 || now-window.start_ms < 450U) return 0;
+  const uint32_t required_ms = run.phase == TOOL_AUTO_HOLD ? TOOL_NEUTRAL_HOLD_MS : 450U;
+  if (++window.n < 12 || now-window.start_ms < required_ms) return 0;
   *pose = (ToolSample){0};
   for (unsigned j=0; j<7; ++j) {
     pose->q[j]=window.sum.q[j]/window.n;
@@ -507,6 +552,7 @@ void AppTool_SampleTick(ToolCalibrationKind k)
   if (s->state != TOOL_CAPTURING) return;
   ToolSample pose;
   const int step = window_step(k, &pose);
+  if (step==WINDOW_LOADED_HOLD) { finish_capture(k,TOOL_LOADED_HOLD); return; }
   if (step < 0) { finish_capture(k, TOOL_UNSTEADY); return; }
   if (!step) return;
   const unsigned start=start_of(k),pos=start+window.index;
@@ -547,6 +593,10 @@ void AppTool_Solve(ToolCalibrationKind k)
   if (run.phase) return;
   invalidate(k);
   s->proposed = AppTool_Draft()->profile;
+  if (k==TOOL_PAYLOAD) {
+    s->proposed.mass_kg=0.f;
+    memset(s->proposed.com_m,0,sizeof(s->proposed.com_m));
+  }
   s->rms = 0;
   if (k==TOOL_TCP && s->poses!=AppTool_TcpGoal()) { s->state=TOOL_TARGET_COUNT; return; }
   ToolFitStatus fit=TOOL_NEED_POSES;
@@ -562,19 +612,17 @@ void AppTool_Solve(ToolCalibrationKind k)
     else fit=ToolCalibration_Orient(method==TOOL_AXES_ZX?x:NULL,z,&s->proposed,&s->rms);
   } else {
     const ToolSample *rows=AppTool_Sample(k,0);
-    /* Measured unloaded torques replace the arm model only for every pose. */
-    int paired=k==TOOL_PAYLOAD && s->poses;
-    for(unsigned i=0;paired && i<s->poses;++i) paired=rows[i].paired;
-    s->paired=(uint8_t)paired;
-    fit=ToolCalibration_Estimate(k,rows,s->poses,paired,&s->proposed,&s->quality,point_errors+start_of(k));
+    fit=ToolCalibration_EstimateWithWorkspace(&fit_workspace,k,rows,s->poses,
+                                              &s->proposed,&s->quality,point_errors+start_of(k));
     s->rms=s->quality.rms;
-    if(k==TOOL_PAYLOAD && s->poses>=10) {
+    if(fit==TOOL_OK && k==TOOL_PAYLOAD && s->poses>=10) {
       const unsigned half=s->poses/2;
       s->split_valid=1;
       for(unsigned j=0;j<2;++j) {
         ArmToolProfile tmp=s->proposed;
         ToolFitReport part;
-        if (ToolCalibration_Estimate(k,rows+(j?half:0),j?s->poses-half:half,paired,&tmp,&part,NULL)!=TOOL_OK)
+        if (ToolCalibration_EstimateWithWorkspace(&fit_workspace,k,rows+(j?half:0),
+                                                  j?s->poses-half:half,&tmp,&part,NULL)!=TOOL_OK)
           s->split_valid=0;
         s->half_mass[j]=tmp.mass_kg;
       }
@@ -600,7 +648,7 @@ void AppTool_Reset(ToolCalibrationKind k)
 void AppTool_Save(ToolCalibrationKind k)
 {
   AppToolStatus *s=status(k);
-  if (!s->preview || editing==TOOL_FLANGE_ID) return;
+  if (!s->preview || editing==TOOL_FLANGE_ID || (k==TOOL_PAYLOAD && s->quality.issues)) return;
   ArmToolProfile *p=&sessions[editing].draft.profile;
   if (k==TOOL_PAYLOAD) {
     p->mass_kg=s->proposed.mass_kg;
@@ -612,51 +660,34 @@ void AppTool_Save(ToolCalibrationKind k)
 
 /* ---- Automatic payload identification ---------------------------------- */
 
-/* Wrist offsets (J5, J6, J7) from the pattern centre: a serpentine over
- * J6 x J7 and one J5 pose.  With J1-J4 still, the shoulder and elbow torques
- * carry the mass and the wrist torques the centre of mass; with the firmware
- * model this conditions the fit at any start pose (checked before moving).
- * Only the wrist turning keeps the swept volume close to the tool. */
-static const float wrist_pattern[TOOL_AUTO_POSES][3]={
-  {0,0,0},{0,0,1.f},{0,.6f,1.f},{0,.6f,0},{0,.6f,-1.f},
-  {0,0,-1.f},{0,-.6f,-1.f},{0,-.6f,0},{0,-.6f,1.f},{.5f,-.6f,1.f}
-};
-static const float wrist_span[3]={.5f,.6f,1.f};
-/* An unknown tool must not swing into the forearm: |J6| stays below this. */
-#define TOOL_AUTO_WRIST_BEND 1.4f
-#define TOOL_AUTO_LIMIT_MARGIN .1f /* rad inside the wrist limits; J1-J4 0.02 */
-#define TOOL_AUTO_SPREAD_MIN .05f  /* 5x the fit's own rejection (0.01) */
-#define TOOL_AUTO_BASELINE_RAD .1f /* a baseline belongs to a start this close */
-#define TOOL_AUTO_PAIR_RAD .017453293f /* paired poses agree within 1 deg */
-/* J1-J4 stay where they are (off a joint stop by 0.02 rad, the limits of the
- * gravity model's samples); the wrist pattern is shifted inside its limits. */
-static void plan(const float q0[7], float target[TOOL_AUTO_POSES][7])
+#define TOOL_AUTO_SPREAD_MIN .05f
+static float approach_angle(unsigned pose, unsigned j, int side)
+{
+  return payload_poses[pose][j]+(j ? side*TOOL_APPROACH_RAD : 0.f);
+}
+
+/* Validate every waypoint before requesting any movement. Joint limits do
+ * not account for the mounted tool, obstacles or the path from the start. */
+static int plan(void)
 {
   const float *lower=ArmGravity_Lower(), *upper=ArmGravity_Upper();
-  float centre[7];
-  for (unsigned j=0;j<7;++j) {
-    const float margin=j<4 ? .02f : TOOL_AUTO_LIMIT_MARGIN+wrist_span[j-4];
-    float lo=lower[j]+margin, hi=upper[j]-margin;
-    if (j==5) { lo=fmaxf(lo,-TOOL_AUTO_WRIST_BEND+wrist_span[1]); hi=fminf(hi,TOOL_AUTO_WRIST_BEND-wrist_span[1]); }
-    centre[j]=lo>hi ? .5f*(lo+hi) : fminf(fmaxf(q0[j],lo),hi);
+  for (unsigned j=0; j<7; ++j)
+    if (!(lower[j]<=home[j] && home[j]<=upper[j])) return 0;
+  for (unsigned i=0; i<TOOL_AUTO_POSES; ++i) {
+    for (int side=-1;side<=1;++side) {
+      for (unsigned j=0; j<7; ++j) {
+        const float q=approach_angle(i,j,side);
+        const float margin=j<4 ? .02f : .1f;
+        if (!isfinite(q) || q<lower[j]+margin || q>upper[j]-margin ||
+            (j==5 && fabsf(q)>1.4f)) return 0;
+      }
+    }
   }
-  for (unsigned i=0;i<TOOL_AUTO_POSES;++i)
-    for (unsigned j=0;j<7;++j) target[i][j]=centre[j]+(j>=4 ? wrist_pattern[i][j-4] : 0.f);
+  return ToolCalibration_PayloadSpreadWithWorkspace(&fit_workspace,payload_poses,TOOL_AUTO_POSES)>=TOOL_AUTO_SPREAD_MIN;
 }
-static void measured(float q[7])
-{
-  platform_enter_critical();
-  for (unsigned j=0;j<7;++j)
-    q[j]=(dm_motors[j].position-dm_motor_runtime.zero_offset[j])*DM_MOTOR_DIRECTION(j);
-  platform_exit_critical();
-}
-static int near_pose(const float a[7], const float b[7], float tolerance)
-{
-  for (unsigned j=0;j<7;++j) if (!(fabsf(a[j]-b[j])<=tolerance)) return 0;
-  return 1;
-}
+
 /* An enabled, settled IDLE hold that no PC motion or local mode owns. */
-static int auto_ready(float q[7])
+static int auto_ready(void)
 {
   platform_enter_critical();
   const uint32_t now=platform_now_ms();
@@ -665,30 +696,29 @@ static int auto_ready(float q[7])
          eth_udp_command.control_mode==DM_ETH_CONTROL_IDLE && !AppSafety_Stopping() &&
          !AppGravity_Owned() && !AppMotion_Owned() && !AppSafety_TorqueLimitMask();
   for (unsigned j=0;j<7;++j) {
-    q[j]=(dm_motors[j].position-dm_motor_runtime.zero_offset[j])*DM_MOTOR_DIRECTION(j);
+    const float q=(dm_motors[j].position-dm_motor_runtime.zero_offset[j])*DM_MOTOR_DIRECTION(j);
     ok=ok && dm_motor_runtime.enabled[j] && dm_motors[j].state==1 && dm_motors[j].feedback_count &&
        (int32_t)(now-dm_motors[j].feedback_tick)<=30 && fabsf(dm_motors[j].velocity)<=.04f &&
-       isfinite(q[j]);
+       isfinite(q) && isfinite(dm_motors[j].torque) &&
+       q>=ArmGravity_Lower()[j]-ARM_IK_SEED_MARGIN_RAD &&
+       q<=ArmGravity_Upper()[j]+ARM_IK_SEED_MARGIN_RAD;
   }
   platform_exit_critical();
   return ok;
 }
-int AppTool_BaselineReady(void)
+int AppTool_AutoActive(void) { return run.phase!=TOOL_AUTO_IDLE; }
+ToolAutoPhase AppTool_AutoPhase(void) { return run.phase; }
+
+static int auto_move(ToolAutoPhase phase, const float target[7])
 {
-  if (!baseline.valid) return 0;
-  float q[7];
-  measured(q);
-  return near_pose(q,baseline.start,TOOL_AUTO_BASELINE_RAD);
-}
-int AppTool_AutoActive(void) { return run.phase!=AUTO_OFF; }
-static int auto_move(const float target[7])
-{
+  const int final_leg=phase==TOOL_AUTO_INCREASING || phase==TOOL_AUTO_DECREASING;
+  const float speed=final_leg ? TOOL_SAMPLE_SPEED_RAD_S : TOOL_TRANSIT_SPEED_RAD_S;
   AppMotion_FeedLocal();
-  if (!AppLocalControl_RequestMove(target,TOOL_AUTO_SPEED_RAD_S)) return 0;
+  if (!AppLocalControl_RequestMove(target,speed,run.motion_id)) return 0;
   AppLocalMoveReply reply;
   AppLocalControl_MoveReply(&reply);
   run.request=reply.requested;
-  run.phase=AUTO_MOVE;
+  run.phase=phase;
   run.since=platform_now_ms();
   return 1;
 }
@@ -697,9 +727,9 @@ static int auto_move(const float target[7])
 static void auto_fail(ToolRunResult result, uint8_t detail)
 {
   AppLocalControl_EndMoves();
-  run.phase=AUTO_OFF;
+  run.phase=TOOL_AUTO_IDLE;
   AppToolStatus *s=status(TOOL_PAYLOAD);
-  if (!run.empty) drop_samples(TOOL_PAYLOAD);
+  drop_samples(TOOL_PAYLOAD);
   s->auto_result=(uint8_t)result;
   s->auto_detail=detail;
   s->state=TOOL_AUTO_STOPPED;
@@ -707,24 +737,21 @@ static void auto_fail(ToolRunResult result, uint8_t detail)
 static void auto_finish(void)
 {
   AppLocalControl_EndMoves();
-  run.phase=AUTO_OFF;
-  status(TOOL_PAYLOAD)->auto_result=TOOL_RUN_OK;
-  if (!run.empty) { AppTool_Solve(TOOL_PAYLOAD); return; }
-  memcpy(baseline.start,run.start,sizeof(baseline.start));
-  memcpy(baseline.target,run.target,sizeof(baseline.target));
-  baseline.valid=1;
-  status(TOOL_PAYLOAD)->state=TOOL_BASELINE_READY;
+  run.phase=TOOL_AUTO_IDLE;
+  AppToolStatus *s=status(TOOL_PAYLOAD);
+  s->auto_result=TOOL_RUN_OK;
+  AppTool_Solve(TOOL_PAYLOAD);
+  const ToolFitReport *q=&s->quality;
+  printf("PAYLOAD fit=%s poses=%u rms_mNm=%ld issues=%u rms_joint=%u joint_mNm=%ld "
+         "omitted_joint=%u shift_g=%ld\r\n",s->preview?"OK":"REJECT",s->poses,
+         lroundf(s->rms*1000),q->issues,q->rms_joint+1U,lroundf(q->joint_rms*1000),
+         q->omitted_joint+1U,lroundf(q->mass_shift_kg*1000));
 }
 static void auto_store(const ToolSample *pose)
 {
-  if (run.empty) { baseline.pose[run.pose]=*pose; return; }
   AppToolStatus *s=status(TOOL_PAYLOAD);
   ToolSample p=*pose;
   p.slot=run.pose;
-  if (run.paired && near_pose(p.q,baseline.pose[run.pose].q,TOOL_AUTO_PAIR_RAD)) {
-    memcpy(p.unloaded,baseline.pose[run.pose].torque,sizeof(p.unloaded));
-    p.paired=1;
-  }
   const unsigned pos=start_of(TOOL_PAYLOAD)+s->poses;
   memmove(points+pos+1,points+pos,(used-pos)*sizeof(*points));
   memmove(point_errors+pos+1,point_errors+pos,(used-pos)*sizeof(*point_errors));
@@ -738,6 +765,109 @@ static void auto_lost(const AppMotionLocalStatus *m)
   if (m->state==ARM_CANCELLED) auto_fail(TOOL_RUN_STOPPED,0);
   else auto_fail(TOOL_RUN_FAILED,m->state==ARM_FAILED ? (uint8_t)(0x40U | m->reason) : 0U);
 }
+static void auto_next(ToolAutoPhase phase,const float q[7])
+{
+  if (!auto_move(phase,q)) auto_fail(TOOL_RUN_REFUSED,INFRABOT_REPLY_BUSY);
+}
+
+/* The tool stays mounted for both directions. The transfer ends at this
+ * offset, then the slow final leg goes to the same centre on both passes. */
+static void auto_offset(ToolAutoPhase phase)
+{
+  float q[7];
+  for (unsigned j=0;j<7;++j) q[j]=approach_angle(run.pose,j,phase==TOOL_AUTO_BELOW ? -1 : 1);
+  auto_next(phase,q);
+}
+
+/* ARM_DONE is latched. Take a fresh snapshot at the offset so a stuck
+ * joint cannot be counted as two opposite approaches just because the
+ * commanded angles changed. */
+static int approach_snapshot(uint32_t now)
+{
+  const int side=run.phase==TOOL_AUTO_BELOW ? -1 : 1;
+  platform_enter_critical();
+  int ok=dm_motor_runtime.zero_valid && !AppSafety_Braking() && !AppSafety_TorqueLimitMask() &&
+         eth_udp_command.control_mode==DM_ETH_CONTROL_NRT_JOINT;
+  for (unsigned j=0;j<7;++j) {
+    run.approach_q[j]=(dm_motors[j].position-dm_motor_runtime.zero_offset[j])*DM_MOTOR_DIRECTION(j);
+    ok=ok && dm_motor_runtime.enabled[j] && dm_motors[j].state==1 && dm_motors[j].feedback_count &&
+       (int32_t)(now-dm_motors[j].feedback_tick)<=30 && fabsf(dm_motors[j].velocity)<=.05f &&
+       fabsf(run.approach_q[j]-approach_angle(run.pose,j,side))<=.05f;
+  }
+  platform_exit_critical();
+  return ok;
+}
+
+static void auto_arrived(uint32_t now)
+{
+  switch (run.phase) {
+    case TOOL_AUTO_APPROACH:
+      auto_offset(TOOL_AUTO_BELOW);
+      return;
+    case TOOL_AUTO_BELOW:
+    case TOOL_AUTO_ABOVE:
+      if (!approach_snapshot(now)) { auto_fail(TOOL_RUN_UNSTEADY,0); return; }
+      auto_next(run.phase==TOOL_AUTO_BELOW ? TOOL_AUTO_INCREASING : TOOL_AUTO_DECREASING,
+                payload_poses[run.pose]);
+      return;
+    case TOOL_AUTO_INCREASING: run.phase=TOOL_AUTO_SAMPLE_UP; break;
+    case TOOL_AUTO_DECREASING: run.phase=TOOL_AUTO_SAMPLE_DOWN; break;
+    case TOOL_AUTO_RETURN: run.phase=TOOL_AUTO_HOLD; break;
+    case TOOL_AUTO_HOME: auto_finish(); return;
+    default: auto_fail(TOOL_RUN_FAILED,0); return;
+  }
+  run.attempts=0;
+  run.retry_at=now;
+  /* The neutral dwell after all pairs uses centre 0, never centre 10. */
+  window_begin(AUTO_POINT,run.phase==TOOL_AUTO_HOLD ? 0 : run.pose,0);
+}
+
+/* The SDK log retains both raw window means, including refused pairs.
+ * Emit one short integer-only line per window from the LCD task. */
+static void log_side(const ToolSample *p,int increasing)
+{
+  long q[7],tau[7];
+  for (unsigned j=0;j<7;++j) {
+    q[j]=lroundf(p->q[j]*1.e6f);
+    tau[j]=lroundf(p->torque[j]*1.e6f);
+  }
+  printf("PAYLOAD pose=%u side=%s q_urad=%ld,%ld,%ld,%ld,%ld,%ld,%ld "
+         "tau_uNm=%ld,%ld,%ld,%ld,%ld,%ld,%ld\r\n",run.pose+1U,increasing?"up":"down",
+         q[0],q[1],q[2],q[3],q[4],q[5],q[6],tau[0],tau[1],tau[2],tau[3],tau[4],tau[5],tau[6]);
+}
+
+static void auto_sample(ToolSample *pose)
+{
+  const int increasing=run.phase==TOOL_AUTO_SAMPLE_UP;
+  log_side(pose,increasing);
+  for (unsigned j=0;j<7;++j) {
+    const float travel=pose->q[j]-run.approach_q[j];
+    if ((j && (increasing ? travel : -travel)<.02f) ||
+        (!increasing && fabsf(pose->q[j]-run.increasing.q[j])>TOOL_PAIR_TOLERANCE_RAD)) {
+      printf("PAYLOAD pair rejected pose=%u side=%s joint=%u travel_mrad=%ld gap_mrad=%ld\r\n",
+             run.pose+1U,increasing?"up":"down",j+1U,lroundf(travel*1000.f),
+             increasing ? 0L : lroundf(fabsf(pose->q[j]-run.increasing.q[j])*1000.f));
+      auto_fail(TOOL_RUN_PAIR,(uint8_t)(j+1));
+      return;
+    }
+  }
+  if (increasing) {
+    run.increasing=*pose;
+    auto_offset(TOOL_AUTO_ABOVE);
+    return;
+  }
+  /* Give each direction equal weight even if its steady window had more
+   * feedback frames. Keep one editable row per completed pair. */
+  for (unsigned j=0;j<7;++j) {
+    pose->q[j]=.5f*(run.increasing.q[j]+pose->q[j]);
+    pose->torque[j]=.5f*(run.increasing.torque[j]+pose->torque[j]);
+  }
+  auto_store(pose);
+  status(TOOL_PAYLOAD)->auto_pose=++run.pose;
+  if (run.pose==TOOL_AUTO_POSES) auto_next(TOOL_AUTO_RETURN,payload_poses[0]);
+  else auto_offset(TOOL_AUTO_BELOW);
+}
+
 static void auto_tick(void)
 {
   if (!run.phase) return;
@@ -747,7 +877,7 @@ static void auto_tick(void)
   AppMotionLocalStatus moving;
   AppLocalControl_MoveReply(&reply);
   AppMotion_LocalStatus(&moving);
-  if (run.phase==AUTO_MOVE) {
+  if (run.phase!=TOOL_AUTO_SAMPLE_UP && run.phase!=TOOL_AUTO_SAMPLE_DOWN && run.phase!=TOOL_AUTO_HOLD) {
     if (reply.processed!=run.request) {
       if (now-run.since>1000U) auto_fail(TOOL_RUN_REFUSED,INFRABOT_REPLY_BUSY);
       return;
@@ -759,14 +889,10 @@ static void auto_tick(void)
       if (now-run.since>45000U) auto_fail(TOOL_RUN_FAILED,0x40U|ARM_MOTION_TIMEOUT);
       return;
     }
-    if (run.returning) { auto_finish(); return; }
-    run.phase=AUTO_SAMPLE;
-    run.attempts=0;
-    run.retry_at=now;
-    window_begin(AUTO_POINT,run.pose,0);
+    auto_arrived(now);
     return;
   }
-  if (!moving.owned || moving.state!=ARM_DONE) { auto_lost(&moving); return; }
+  if (!moving.owned || moving.id!=run.motion_id || moving.state!=ARM_DONE) { auto_lost(&moving); return; }
   if ((int32_t)(now-run.retry_at)<0) return;
   ToolSample pose;
   const int step=window_step(TOOL_PAYLOAD,&pose);
@@ -775,54 +901,44 @@ static void auto_tick(void)
      * (touching something, a cable pulling) ends the run. */
     if (++run.attempts>=12U) { auto_fail(TOOL_RUN_UNSTEADY,0); return; }
     run.retry_at=now+250U;
-    window_begin(AUTO_POINT,run.pose,0);
+    window_begin(AUTO_POINT,window.index,0);
     return;
   }
   if (!step) return;
-  auto_store(&pose);
-  status(TOOL_PAYLOAD)->auto_pose=++run.pose;
-  if (run.pose>=TOOL_AUTO_POSES) run.returning=1;
-  if (!auto_move(run.returning ? run.start : run.target[run.pose]))
-    auto_fail(TOOL_RUN_REFUSED,INFRABOT_REPLY_BUSY);
+  if (run.phase==TOOL_AUTO_HOLD) {
+    /* This extra settled window belongs only to the return, not the fit. */
+    auto_next(TOOL_AUTO_HOME,home);
+    return;
+  }
+  auto_sample(&pose);
 }
-int AppTool_AutoStart(int empty)
+int AppTool_AutoStart(void)
 {
   AppToolStatus *s=status(TOOL_PAYLOAD);
   if (run.phase || editing==TOOL_FLANGE_ID) return 0;
   for (unsigned k=0;k<TOOL_KIND_COUNT;++k) AppTool_CancelSample((ToolCalibrationKind)k);
-  float q0[7];
-  if (!auto_ready(q0)) {
+  s->auto_result=TOOL_RUN_OK;
+  s->auto_detail=0;
+  if (!auto_ready()) {
     s->state=TOOL_AUTO_REFUSED;
     return 0;
   }
-  /* The unloaded run measures the bare arm: the model must not add a tool. */
-  if (empty && library.active!=TOOL_FLANGE_ID) {
-    s->auto_result=TOOL_RUN_TOOL_ACTIVE;
-    s->state=TOOL_AUTO_REFUSED;
-    return 0;
-  }
+  if (used-s->poses+TOOL_AUTO_POSES>TOOL_SAMPLE_CAPACITY) { s->state=TOOL_FULL; return 0; }
   memset(&run,0,sizeof(run));
-  run.empty=(uint8_t)(empty!=0);
-  memcpy(run.start,q0,sizeof(run.start));
-  if (!empty && baseline.valid && near_pose(q0,baseline.start,TOOL_AUTO_BASELINE_RAD)) {
-    /* The same poses as the unloaded run, for one-to-one differences. */
-    memcpy(run.target,baseline.target,sizeof(run.target));
-    run.paired=1;
-  } else plan(q0,run.target);
-  if (ToolCalibration_PayloadSpread((const float (*)[7])run.target,TOOL_AUTO_POSES)<TOOL_AUTO_SPREAD_MIN) {
+  if (!plan()) {
     s->auto_result=TOOL_RUN_POSE;
     s->state=TOOL_AUTO_REFUSED;
     return 0;
   }
-  if (!empty) {
-    if (used-s->poses+TOOL_AUTO_POSES>TOOL_SAMPLE_CAPACITY) { s->state=TOOL_FULL; return 0; }
-    drop_samples(TOOL_PAYLOAD);
-  } else baseline.valid=0;
+  if (!auto_move(TOOL_AUTO_APPROACH,payload_poses[0])) {
+    s->auto_result=TOOL_RUN_REFUSED;
+    s->auto_detail=INFRABOT_REPLY_BUSY;
+    s->state=TOOL_AUTO_REFUSED;
+    return 0;
+  }
+  drop_samples(TOOL_PAYLOAD);
   s->auto_pose=0;
-  s->auto_result=TOOL_RUN_OK;
-  s->auto_detail=0;
   s->state=TOOL_AUTO_RUNNING;
-  if (!auto_move(run.target[0])) { auto_fail(TOOL_RUN_REFUSED,INFRABOT_REPLY_BUSY); return 0; }
   return 1;
 }
 void AppTool_AutoStop(void)

@@ -1126,7 +1126,7 @@ static void AppLcdUi_DrawGravityPage(void)
 static uint8_t tool_open, tool_redraw, tool_guide_requested;
 static ToolCalibrationKind tool_kind;
 typedef enum { TOOL_ROWS, TOOL_RESULT, TOOL_COUNT, TOOL_MANAGER, TOOL_KEYBOARD, TOOL_VIEW_PICK, TOOL_DETAIL, TOOL_METHOD,
-               TOOL_DELETE, TOOL_MANUAL, TOOL_DISCARD, TOOL_POINT_DETAIL, TOOL_AUTO, TOOL_BASELINE } ToolPage;
+               TOOL_DELETE, TOOL_MANUAL, TOOL_DISCARD, TOOL_POINT_DETAIL, TOOL_AUTO } ToolPage;
 static ToolPage tool_page;
 static unsigned tool_first, tool_goal, tool_previous_count;
 static uint8_t tool_wizard;
@@ -1382,7 +1382,14 @@ static void AppLcdUi_Task(void *argument)
      * disable, whichever page is open (no-op with nothing queued). */
     (void)AppTool_Flush();
     if (tool_open) {
+      const int was_identifying=AppTool_AutoActive();
       ToolPage_Frame(was_touched);
+      if (was_identifying && !AppTool_AutoActive()) {
+        /* Report after the complete fit has unwound, outside the motor task. */
+        printf("LCD: payload stack_min_free=%luB allocated=%luB\r\n",
+               (unsigned long)uxTaskGetStackHighWaterMark(NULL)*sizeof(StackType_t),
+               (unsigned long)DM_LCD_TOTAL_STACK_WORDS*sizeof(StackType_t));
+      }
       if (!tool_open) {
         enter_page = 1;
         ui_pressed = UI_NO_BUTTON;
@@ -1439,6 +1446,8 @@ static void AppLcdUi_Task(void *argument)
 
 BaseType_t AppLcdUi_CreateTask(void)
 {
+  _Static_assert(DM_LCD_TOTAL_STACK_WORDS*sizeof(StackType_t)>=8192U,
+                 "LCD calibration requires stack space for IK, QR and exception frames");
   if (!AppLcd_Ready()) return pdPASS;
-  return xTaskCreate(AppLcdUi_Task, "lcd", DM_LCD_TASK_STACK, NULL, DM_LCD_TASK_PRIORITY, NULL);
+  return xTaskCreate(AppLcdUi_Task, "lcd", DM_LCD_TOTAL_STACK_WORDS, NULL, DM_LCD_TASK_PRIORITY, NULL);
 }

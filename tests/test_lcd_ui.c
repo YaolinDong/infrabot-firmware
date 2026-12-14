@@ -223,11 +223,15 @@ int AppTool_PosIndex(unsigned i) {return i<tool_mock.poses?(int)i:-1;}
 float AppTool_PointError(ToolCalibrationKind k,unsigned i) {(void)k;(void)i;return -1;}
 void AppTool_RecordAt(ToolCalibrationKind k,unsigned i) {(void)i;AppTool_StartSample(k);}
 void AppTool_CheckTcp(void) {AppTool_StartSample(TOOL_TCP);}
-static int ui_auto,ui_auto_starts,ui_auto_empty,ui_baseline,ui_unsaved,ui_tcp_complete;
-int AppTool_AutoStart(int empty) {ui_auto=1;++ui_auto_starts;ui_auto_empty=empty;tool_mock.state=TOOL_AUTO_RUNNING;return 1;}
+static int ui_auto,ui_auto_starts,ui_unsaved,ui_tcp_complete;
+static ToolAutoPhase ui_phase, ui_next_phase;
+ToolAutoPhase AppTool_AutoPhase(void) {return ui_auto?ui_phase:TOOL_AUTO_IDLE;}
+int AppTool_AutoStart(void) {
+  ui_auto=1;++ui_auto_starts;ui_phase=ui_next_phase=TOOL_AUTO_APPROACH;
+  tool_mock.state=TOOL_AUTO_RUNNING;return 1;
+}
 void AppTool_AutoStop(void) {if(ui_auto){ui_auto=0;tool_mock.state=TOOL_AUTO_STOPPED;tool_mock.auto_result=TOOL_RUN_STOPPED;}}
 int AppTool_AutoActive(void) {return ui_auto;}
-int AppTool_BaselineReady(void) {return ui_baseline;}
 int AppTool_Flush(void) {return !ui_unsaved;}
 int AppTool_Unsaved(void) {return ui_unsaved;}
 int AppTool_FlashFailed(void) {return 0;}
@@ -252,7 +256,9 @@ int AppTool_DeleteSample(ToolCalibrationKind k,unsigned i) {(void)k;assert(i<too
 
 const AppToolStatus *AppTool_Status(ToolCalibrationKind k) { (void)k;return &tool_mock; }
 const ArmToolProfile *AppTool_Active(void) { return &tool_active_mock; }
-void AppTool_SampleTick(ToolCalibrationKind k) { (void)k; }
+void AppTool_SampleTick(ToolCalibrationKind k) {
+  if (k==TOOL_PAYLOAD && ui_auto) ui_phase=ui_next_phase;
+}
 void AppTool_CancelSample(ToolCalibrationKind k) { (void)k;AppTool_AutoStop(); }
 void AppTool_StartSample(ToolCalibrationKind k) { (void)k;tool_mock.state=TOOL_CAPTURING; }
 void AppTool_Solve(ToolCalibrationKind k) { (void)k;tool_mock.state=TOOL_MORE; }
@@ -330,10 +336,25 @@ static void check_tool_rows(const char *dir)
   tool_open=0;ui_goal=4;
 }
 
+/* The phase changes inside the LCD tick, even between two frames that
+ * report the same number of collected poses. */
+static void payload_stage(ToolAutoPhase next,const char *dir,const char *name)
+{
+  const unsigned before=drawing;
+  ui_next_phase=next;
+  ToolPage_Frame(0);
+  assert(drawing>before && AppTool_AutoPhase()==next);
+  save(dir,name);
+}
+
 /* Payload: one button; STOP ends it; the result opens by itself. */
 static void check_payload_page(const char *dir)
 {
   assert(tool_open && tool_kind==TOOL_PAYLOAD && tool_page==TOOL_AUTO);
+#ifdef TEST_LCD_43
+  const uint8_t saved_language=small_ui.language;
+  small_ui.language=APP_UI_LANGUAGE_ZH;
+#endif
   const uint8_t saved_mode=mock_status;
   const AppLocalControlStatus saved_local=mock_local_control;
   const unsigned bottom=AppLcd_PhysicalHeight()-26U;
@@ -346,17 +367,45 @@ static void check_payload_page(const char *dir)
   tool_tap(100,118);assert(!ui_auto_starts); /* not from hand-guiding */
   mock_status=ROBOT_STATUS_IDLE_HOLD;
   ToolPage_Frame(0);save(dir,"settings-payload");
-  tool_tap(100,118);assert(ui_auto_starts==1 && !ui_auto_empty && ui_auto);
-  tool_mock.auto_pose=3;ToolPage_Frame(0);save(dir,"settings-payload-running");
+  tool_tap(100,118);assert(ui_auto_starts==1 && ui_auto);
+  mock_status=ROBOT_STATUS_NRT_JOINT;
+  ToolPage_Frame(0);save(dir,"settings-payload-approach");
+  tool_mock.auto_pose=3;
+  payload_stage(TOOL_AUTO_BELOW,dir,"settings-payload-below");
+  payload_stage(TOOL_AUTO_INCREASING,dir,"settings-payload-increasing");
+  payload_stage(TOOL_AUTO_SAMPLE_UP,dir,"settings-payload-running");
+  payload_stage(TOOL_AUTO_ABOVE,dir,"settings-payload-above");
+  payload_stage(TOOL_AUTO_DECREASING,dir,"settings-payload-decreasing");
+  payload_stage(TOOL_AUTO_SAMPLE_DOWN,dir,"settings-payload-down");
+  tool_mock.auto_pose=TOOL_AUTO_POSES;
+  payload_stage(TOOL_AUTO_RETURN,dir,"settings-payload-return");
+  payload_stage(TOOL_AUTO_HOLD,dir,"settings-payload-hold");
+  payload_stage(TOOL_AUTO_HOME,dir,"settings-payload-zero");
   /* Hold here and Hand-guide are off while it runs; Stop ends it. */
   const unsigned motion_y=AppLcd_PhysicalHeight()-70U;
   tool_tap(10,motion_y);tool_tap(260,motion_y);assert(actions==before && ui_auto);
   tool_tap(100,118);assert(!ui_auto && tool_mock.state==TOOL_AUTO_STOPPED && actions==before);
+  mock_status=ROBOT_STATUS_IDLE_HOLD;
   ToolPage_Frame(0);save(dir,"settings-payload-stopped");
+  tool_mock.auto_result=TOOL_RUN_PAIR;tool_mock.auto_detail=4;tool_redraw=1;
+  ToolPage_Frame(0);save(dir,"settings-payload-pair-error");
   /* The top-bar STOP ends it too, and stops the arm. */
   tool_tap(100,118);assert(ui_auto);
   tool_tap(430,18);assert(!ui_auto && actions==before+1 && last_action==APP_LOCAL_STOP);
   ++before;
+  /* A failed result opens diagnostics but cannot be copied to the draft. */
+  tool_tap(100,118);assert(ui_auto);
+  ui_auto=0;tool_mock=(AppToolStatus){.state=TOOL_RESIDUAL,.poses=TOOL_AUTO_POSES,
+    .quality={.valid=1,.issues=TOOL_CHECK_JOINT_RMS|TOOL_CHECK_MASS_SHIFT,
+              .rms_joint=6,.joint_rms=.376f,.joint_limit=.15f,
+              .omitted_joint=3,.mass_shift_kg=.933f,.mass_limit_kg=.285f}};
+  ToolPage_Frame(0);assert(tool_page==TOOL_RESULT);
+  save(dir,"settings-payload-rejected");
+  tool_tap(300,bottom);assert(tool_page==TOOL_RESULT && tool_mock.state==TOOL_RESIDUAL);
+  tool_tap(50,bottom);assert(tool_page==TOOL_ROWS);
+  tool_tap(20,18);assert(tool_page==TOOL_AUTO);
+  tool_tap(300,bottom);assert(tool_page==TOOL_RESULT);
+  tool_tap(20,18);assert(tool_page==TOOL_AUTO);
   /* A finished run opens its result. */
   tool_tap(100,118);assert(ui_auto);
   ui_auto=0;tool_mock=(AppToolStatus){.state=TOOL_FIT_READY,.preview=1,.poses=TOOL_AUTO_POSES,
@@ -364,17 +413,12 @@ static void check_payload_page(const char *dir)
   ToolPage_Frame(0);assert(tool_page==TOOL_RESULT);
   save(dir,"settings-payload-result");
   tool_tap(300,bottom);assert(tool_mock.state==TOOL_SAVED && tool_page==TOOL_DETAIL);
-  /* The unloaded baseline: activate Flange, run without a tool. */
-  OpenTool(TOOL_PAYLOAD);
-  tool_tap(390,118);assert(tool_page==TOOL_BASELINE);
-  save(dir,"settings-payload-baseline");
-  tool_tap(100,160);assert(tool_page==TOOL_AUTO);
-  tool_tap(390,118);tool_tap(350,160);
-  assert(tool_lib.active==TOOL_FLANGE_ID && ui_auto && ui_auto_empty && tool_page==TOOL_AUTO);
-  AppTool_AutoStop();tool_lib.active=0;tool_lib.applied=tool_lib.tools[0];
-  ui_baseline=1;ToolPage_Frame(0);save(dir,"settings-payload-baseline-ready");ui_baseline=0;
+  assert(tool_lib.active==0);
   while(tool_open) tool_tap(20,18);
   assert(actions==before);
+#ifdef TEST_LCD_43
+  small_ui.language=saved_language;
+#endif
   mock_local_control=saved_local;
   mock_status=saved_mode;
 }

@@ -15,12 +15,14 @@ void AppLocalControl_Process(void);
 void AppLocalControl_Status(AppLocalControlStatus *out);
 const char *AppLocalControl_Message(const AppLocalControlStatus *status);
 
-/* MCU-local joint moves for the tool page's automatic payload routine.  The
+/* Payload identification only. Bare-arm feed-forward, independent of the
+ * selected tool. Normal hand-guiding and PC moves do not use this path. The
  * LCD posts one target (J1-J7, rad; speed rad/s); the control task switches an
  * IDLE hold to NRT joint mode and runs it as a local motion session
  * (app_motion.h).  A STOP or DISABLE drops a queued request.  Returns 0 while
- * the previous request is still queued. */
-uint8_t AppLocalControl_RequestMove(const float target[7], float speed);
+ * the previous request is still queued. previous_id=0 opens a new session;
+ * a continuation must match the last completed move of a live session. */
+uint8_t AppLocalControl_RequestMove(const float target[7], float speed, uint32_t previous_id);
 /* Ends the local session: a finished one returns to a local IDLE hold, one
  * still moving makes a controlled stop. */
 void AppLocalControl_EndMoves(void);

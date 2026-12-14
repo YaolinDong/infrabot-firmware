@@ -300,6 +300,7 @@ tests/test_lcd_schedule.c
 tests/test_lcd_slider.c
 tests/test_lcd_ui.c
 tests/test_local_control.c
+tests/test_local_moves.c
 tests/test_panel.c
 tests/test_persist.c
 tests/test_protocol_info.c

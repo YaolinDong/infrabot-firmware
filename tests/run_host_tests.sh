@@ -103,7 +103,8 @@ run test_local_control -DAPP_GRAVITY_REAL_TEST -Itests/mocks $INCLUDES $MOTION \
   $HOST_SRC/app_local_control.c tests/test_local_control.c "$OUT/gravity.o"
 run test_local_moves -DAPP_GRAVITY_REAL_TEST -Itests/mocks $INCLUDES $MOTION \
   $HOST_SRC/app_motion.c $HOST_SRC/app_safety.c $HOST_SRC/app_control_mode.c $HOST_SRC/app_gravity.c $HOST_SRC/app_admittance.c $HOST_SRC/arm_admittance_jitter.c $HOST_SRC/app_admittance_parameters.c $HOST_SRC/arm_admittance.c $HOST_SRC/arm_impedance.c $HOST_SRC/app_impedance.c \
-  $HOST_SRC/app_local_control.c tests/test_local_moves.c "$OUT/gravity.o"
+  -ffunction-sections -fdata-sections -Wl,--gc-sections $HOST_SRC/app_local_control.c \
+  $HOST_SRC/app_tool.c $HOST_SRC/tool_calibration.c tests/test_local_moves.c "$OUT/gravity.o"
 run test_lcd_slider $INCLUDES tests/test_lcd_slider.c
 run test_tool_calibration -Itests/mocks $INCLUDES $HOST_SRC/app_tool.c $HOST_SRC/tool_calibration.c $HOST_SRC/infrabot_ik_mcu.c tests/test_tool_calibration.c "$OUT/gravity.o"
 run test_persist -ffunction-sections -fdata-sections $HOST_SRC/tool_calibration.c -Wl,--gc-sections -Wno-int-to-pointer-cast -Wno-pointer-to-int-cast -Itests/mocks/persist -Itests/mocks $INCLUDES tests/test_persist.c

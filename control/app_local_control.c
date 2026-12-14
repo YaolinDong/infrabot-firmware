@@ -23,15 +23,17 @@ uint8_t AppLocalControl_SetupPending(void){return preparing || enabling;}
 /* One queued local move (LCD -> control task) and its reply. */
 static volatile uint8_t move_pending, end_pending;
 static float move_target[DM_ARM_MOTOR_COUNT], move_speed;
+static uint32_t previous_move;
 static AppLocalMoveReply move_reply;
 
-uint8_t AppLocalControl_RequestMove(const float target[7], float speed)
+uint8_t AppLocalControl_RequestMove(const float target[7], float speed, uint32_t previous_id)
 {
   platform_enter_critical();
-  const uint8_t free = !move_pending;
+  const uint8_t free = !move_pending && !end_pending;
   if (free) {
     for (unsigned i = 0; i < DM_ARM_MOTOR_COUNT; ++i) move_target[i] = target[i];
     move_speed = speed;
+    previous_move = previous_id;
     move_pending = 1U;
     ++move_reply.requested;
   }
@@ -58,14 +60,12 @@ static void drop_moves(void)
   }
   platform_exit_critical();
 }
-/* The feed-forward of a local move: the static model (gravity, the identified
- * offset/spring terms and the active tool) at the commanded pose, capped like
- * the gravity modes'. */
-static int move_torque(const float q[DM_ARM_MOTOR_COUNT], float torque[DM_ARM_MOTOR_COUNT])
+/* The only local move client is payload ID. Use the same bare-arm model for
+ * every leg and dwell as for the fit. Never change the active tool or TCP. */
+static int payload_move_torque(const float q[DM_ARM_MOTOR_COUNT], float torque[DM_ARM_MOTOR_COUNT])
 {
   static const float limit[DM_ARM_MOTOR_COUNT] = DM_ARM_TORQUE_LIMIT_NM;
-  const float still[DM_ARM_MOTOR_COUNT] = {0};
-  if (!ArmGravity_Evaluate(q, still, 0.0f, torque, NULL)) return 0;
+  if (!ArmGravity_BareStatic(q,torque)) return 0;
   for (unsigned i = 0; i < DM_ARM_MOTOR_COUNT; ++i)
     torque[i] = fminf(fmaxf(torque[i], -.85f*limit[i]), .85f*limit[i]);
   return 1;
@@ -176,11 +176,22 @@ static uint8_t start_move(uint32_t *id)
   static const float kd[DM_ARM_MOTOR_COUNT] = {DM_MIT_KD_8009P, DM_MIT_KD_8009P, DM_MIT_KD_4340P,
     DM_MIT_KD_4340P, DM_MIT_KD_4310, DM_MIT_KD_4310, DM_MIT_KD_4310};
   if (!dm_motor_runtime.zero_valid || !arm_enabled() || AppFdcan_BusFault()) return INFRABOT_REPLY_NOT_READY;
+  /* POS_VEL drives cannot apply the calibration feed-forward. */
+  for (unsigned i=0; i<DM_ARM_MOTOR_COUNT; ++i)
+    if (eth_udp_command.motor_mode[i]!=DM_ETH_MODE_MIT) return INFRABOT_REPLY_MISMATCH;
   if (AppSafety_Braking() || AppSafety_Stopping() || AppGravity_Owned() || AppEnable_InProgress() ||
       eth_maintenance.pending || eth_maintenance.waiting || eth_maintenance.profile_pending)
     return INFRABOT_REPLY_BUSY;
   if (!isfinite(move_speed) || move_speed <= 0.0f || move_speed > DM_ARM_MAX_SPEED_RAD_S)
     return INFRABOT_REPLY_INVALID;
+  /* A STOP between the LCD observing DONE and posting the next waypoint
+   * must never turn that waypoint into a new run from IDLE. */
+  if (previous_move) {
+    AppMotionLocalStatus last;
+    AppMotion_LocalStatus(&last);
+    if (!last.owned || last.id!=previous_move || last.state!=ARM_DONE)
+      return INFRABOT_REPLY_MISMATCH;
+  } else if (eth_udp_command.control_mode!=DM_ETH_CONTROL_IDLE) return INFRABOT_REPLY_MISMATCH;
   uint8_t switched = 0U;
   /* The hold's feed-forward, which the mode switch clears. */
   float hold_torque[DM_ARM_MOTOR_COUNT];
@@ -209,7 +220,7 @@ static uint8_t start_move(uint32_t *id)
     c.kp[i] = move_gain(eth_udp_command.target_kp[i], kp[i], 500.0f);
     c.kd[i] = move_gain(eth_udp_command.target_kd[i], kd[i], 5.0f);
   }
-  const uint8_t result = AppMotion_StartLocal(&c, move_torque, AppEnable_InProgress(), id);
+  const uint8_t result = AppMotion_StartLocal(&c, payload_move_torque, AppEnable_InProgress(), id);
   if (result != ARM_OK && switched) {
     /* Back to the hold this request started from, watched locally, in the
      * same tick: no frame without its feed-forward reaches the drives. */

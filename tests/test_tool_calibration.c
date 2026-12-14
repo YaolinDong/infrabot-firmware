@@ -42,11 +42,12 @@ void AppLocalControl_Request(uint8_t action) { ++local_requests[action]; }
 static float arm_q[7];
 static ArmToolProfile true_tool;
 static float torque_bias[7];
-static int tool_on = 1;
+static int simulate_drag;
+static const float friction[7]={0.f,.35f,.52f,.62f,.07f,.08f,.10f};
 static float potential(const float q[7], const ArmToolProfile *tool)
 {
   ArmIkPose f;
-  ArmIk_Forward(q, &f); /* bare model during generation */
+  ArmIk_ToolPose(q,(float[3]){0},(float[3]){0},&f,NULL,NULL);
   float z = f.position[2];
   for (unsigned i=0; i<3; ++i) z += f.rotation[2][i]*tool->com_m[i];
   return tool->mass_kg*9.80665f*z;
@@ -57,7 +58,6 @@ static void true_torque(const float q[7], float torque[7])
   assert(ArmGravity_BareStatic(q,bare));
   for (unsigned j=0; j<7; ++j) {
     torque[j]=bare[j]+torque_bias[j];
-    if (!tool_on) continue;
     float p[7]; memcpy(p,q,sizeof(p)); p[j]+=.002f;
     const float high=potential(p,&true_tool);
     p[j]-=.004f;
@@ -84,13 +84,15 @@ static void publish_arm(void)
 /* Local moves: arrive after 300 ms; a stop cancels the session. */
 static AppLocalMoveReply move_reply;
 static AppMotionLocalStatus motion;
-static float move_target[7];
+static float move_target[7], requested_speed;
 static uint32_t move_at;
 static unsigned move_count, ends, feeds;
 static uint8_t refuse_moves, fail_move_at;
-uint8_t AppLocalControl_RequestMove(const float target[7], float speed)
+uint8_t AppLocalControl_RequestMove(const float target[7], float speed, uint32_t previous_id)
 {
-  assert(speed>0 && speed<=TOOL_AUTO_SPEED_RAD_S);
+  assert(previous_id==(motion.owned?motion.id:0));
+  requested_speed=speed;
+  assert(speed>0 && speed<=TOOL_TRANSIT_SPEED_RAD_S);
   ++move_reply.requested;
   move_reply.processed=move_reply.requested;
   if (refuse_moves) { move_reply.result=INFRABOT_REPLY_NOT_READY; move_reply.id=0; return 1; }
@@ -120,11 +122,17 @@ uint8_t AppMotion_Owned(void) { return motion.owned; }
 static void frame(ToolCalibrationKind k)
 {
   clock_ms+=33;
+  const ToolAutoPhase phase=AppTool_AutoPhase();
+  const int side=(phase==TOOL_AUTO_INCREASING || phase==TOOL_AUTO_SAMPLE_UP) ? 1 :
+                 (phase==TOOL_AUTO_DECREASING || phase==TOOL_AUTO_SAMPLE_DOWN) ? -1 : 0;
   if (motion.owned && motion.state==ARM_RUNNING && clock_ms-move_at>=300) {
     memcpy(arm_q,move_target,sizeof(arm_q));
+    if (simulate_drag) for (unsigned j=1;j<7;++j) arm_q[j]-=.003f*side;
     motion.state=ARM_DONE;
   }
   publish_arm();
+  if (simulate_drag && motion.state==ARM_DONE)
+    for (unsigned j=1;j<7;++j) dm_motors[j].torque+=side*friction[j]*DM_MOTOR_DIRECTION(j);
   AppTool_SampleTick(k);
 }
 static void frames(ToolCalibrationKind k, unsigned n) { for (unsigned i=0;i<n;++i) frame(k); }
@@ -155,12 +163,24 @@ static void library_test(const ToolSample samples[8])
   assert(AppTool_Editing()==TOOL_FLANGE_ID && AppTool_Name("Flange",0)==TOOL_EDIT_NAME);
   assert(AppTool_Name("Test",1)==TOOL_EDIT_OK && AppTool_Editing()==0);
   dm_motor_runtime.zero_valid = 1;
+  /* The hold after STOP can retain the previous tool's feed-forward.
+   * Refuse that manual capture without changing the hold. */
+  eth_udp_command.target_torque[3]=1.2f;
+  capture(TOOL_PAYLOAD,samples[0].q);
+  assert(AppTool_Status(TOOL_PAYLOAD)->state==TOOL_LOADED_HOLD);
+  assert(!AppTool_Status(TOOL_PAYLOAD)->poses && eth_udp_command.target_torque[3]==1.2f);
+  float bare[7];
+  assert(ArmGravity_BareStatic(samples[0].q,bare));
   for (unsigned i=0; i<8; ++i) {
+    for (unsigned j=0;j<7;++j) {
+      dm_motor_runtime.command_position[j]=samples[i].q[j]*DM_MOTOR_DIRECTION(j);
+      eth_udp_command.target_torque[j]=i==0 ? bare[j] : 0.f;
+    }
     capture(TOOL_PAYLOAD,samples[i].q);
     assert(AppTool_Status(TOOL_PAYLOAD)->poses == i+1);
   }
   AppTool_Solve(TOOL_PAYLOAD);
-  assert(AppTool_Status(TOOL_PAYLOAD)->state == TOOL_FIT_READY && !AppTool_Status(TOOL_PAYLOAD)->paired);
+  assert(AppTool_Status(TOOL_PAYLOAD)->state == TOOL_FIT_READY);
   assert(fabsf(AppTool_Status(TOOL_PAYLOAD)->proposed.mass_kg-.46f)<.002f);
   assert(AppTool_Active()->mass_kg == 0.f);
   AppTool_Save(TOOL_PAYLOAD);
@@ -250,11 +270,67 @@ static void one_tap_test(void)
   AppTool_Reset(TOOL_TCP);
 }
 /* The one-button payload routine on a simulated arm. */
-static void run_auto(int empty)
+static const float ready_pose[7]={0,.7f,0,.8f,0,0,0};
+static const float zero_pose[7]={0};
+enum { AUTO_MOVES=1+4*TOOL_AUTO_POSES+2 };
+static void expect_pose(const float actual[7],const float expected[7])
 {
-  assert(AppTool_AutoStart(empty) && AppTool_AutoActive());
-  for (unsigned n=0;n<2000 && AppTool_AutoActive();++n) frame(TOOL_PAYLOAD);
-  assert(!AppTool_AutoActive());
+  for (unsigned j=0;j<7;++j) assert(fabsf(actual[j]-expected[j])<1e-5f);
+}
+static void advance_to_phase(ToolAutoPhase phase)
+{
+  for (unsigned n=0;n<2000 && AppTool_AutoPhase()!=phase;++n) frame(TOOL_PAYLOAD);
+  assert(AppTool_AutoPhase()==phase);
+}
+static void run_auto(void)
+{
+  const unsigned previous_count=move_count;
+  assert(AppTool_AutoStart() && AppTool_AutoPhase()==TOOL_AUTO_APPROACH);
+  expect_pose(move_target,ready_pose);
+  assert(requested_speed==TOOL_TRANSIT_SPEED_RAD_S);
+  const AppToolStatus *s=AppTool_Status(TOOL_PAYLOAD);
+  float lower[7],centre[7];
+  for(unsigned i=0;i<TOOL_AUTO_POSES;++i) {
+    advance_to_phase(TOOL_AUTO_BELOW);
+    if (!i) expect_pose(arm_q,ready_pose);
+    assert(s->poses==i && s->auto_pose==i && !s->preview);
+    assert(requested_speed==TOOL_TRANSIT_SPEED_RAD_S);
+    memcpy(lower,move_target,sizeof(lower));
+    advance_to_phase(TOOL_AUTO_INCREASING);
+    assert(requested_speed==TOOL_SAMPLE_SPEED_RAD_S);
+    memcpy(centre,move_target,sizeof(centre));
+    if (!i) expect_pose(centre,ready_pose);
+    advance_to_phase(TOOL_AUTO_SAMPLE_UP);
+    advance_to_phase(TOOL_AUTO_ABOVE);
+    assert(s->poses==i && s->auto_pose==i && !AppTool_Sample(TOOL_PAYLOAD,i));
+    assert(requested_speed==TOOL_TRANSIT_SPEED_RAD_S);
+    assert(lower[0]==0.f && centre[0]==0.f && move_target[0]==0.f);
+    for(unsigned j=1;j<7;++j) {
+      assert(fabsf(centre[j]-lower[j]-TOOL_APPROACH_RAD)<1.e-5f);
+      assert(fabsf(move_target[j]-centre[j]-TOOL_APPROACH_RAD)<1.e-5f);
+      assert(lower[j]>ArmGravity_Lower()[j] && move_target[j]<ArmGravity_Upper()[j]);
+    }
+    advance_to_phase(TOOL_AUTO_DECREASING);
+    assert(requested_speed==TOOL_SAMPLE_SPEED_RAD_S);
+    expect_pose(move_target,centre);
+    advance_to_phase(TOOL_AUTO_SAMPLE_DOWN);
+    assert(s->poses==i);
+  }
+  advance_to_phase(TOOL_AUTO_RETURN);
+  assert(AppTool_Status(TOOL_PAYLOAD)->poses==TOOL_AUTO_POSES);
+  expect_pose(move_target,ready_pose);
+  assert(requested_speed==TOOL_TRANSIT_SPEED_RAD_S);
+  advance_to_phase(TOOL_AUTO_HOLD);
+  const uint32_t arrived=clock_ms;
+  expect_pose(arm_q,ready_pose);
+  advance_to_phase(TOOL_AUTO_HOME);
+  assert(clock_ms-arrived>=TOOL_NEUTRAL_HOLD_MS);
+  assert(move_count==previous_count+AUTO_MOVES);
+  assert(requested_speed==TOOL_TRANSIT_SPEED_RAD_S);
+  expect_pose(move_target,zero_pose);
+  advance_to_phase(TOOL_AUTO_IDLE);
+  expect_pose(arm_q,zero_pose);
+  assert(eth_udp_command.control_mode==DM_ETH_CONTROL_IDLE && enabled);
 }
 static void auto_test(void)
 {
@@ -265,75 +341,183 @@ static void auto_test(void)
   true_tool=(ArmToolProfile){.mass_kg=.62f,.com_m={.015f,-.02f,.07f}};
   /* Not from hand-guiding or another mode. */
   mode_status=ROBOT_STATUS_GRAVITY_FREE;
-  assert(!AppTool_AutoStart(0) && AppTool_Status(TOOL_PAYLOAD)->state==TOOL_AUTO_REFUSED && !move_count);
+  assert(!AppTool_AutoStart() && AppTool_Status(TOOL_PAYLOAD)->state==TOOL_AUTO_REFUSED && !move_count);
   mode_status=ROBOT_STATUS_IDLE_HOLD;
-  /* The run: ten wrist poses, J1-J4 never move, back to the start, a fit
-   * against the arm model. */
-  run_auto(0);
+  /* Refuse an out-of-range starting hold before posting a move. */
+  arm_q[3]=-.5f;publish_arm();
+  assert(!AppTool_AutoStart() && !move_count);
+  memcpy(arm_q,start,sizeof(arm_q));publish_arm();
+  run_auto();
   const AppToolStatus *s=AppTool_Status(TOOL_PAYLOAD);
-  assert(move_count==TOOL_AUTO_POSES+1 && ends==1 && s->auto_pose==TOOL_AUTO_POSES);
-  assert(s->poses==TOOL_AUTO_POSES && s->state==TOOL_FIT_READY && !s->paired && s->split_valid);
+  assert(move_count==AUTO_MOVES && ends==1 && s->auto_pose==TOOL_AUTO_POSES);
+  assert(s->poses==TOOL_AUTO_POSES && s->state==TOOL_FIT_READY && s->split_valid);
   assert(fabsf(s->proposed.mass_kg-.62f)<.003f);
   for (unsigned j=0;j<3;++j) assert(fabsf(s->proposed.com_m[j]-true_tool.com_m[j])<.002f);
-  for (unsigned j=0;j<7;++j) assert(fabsf(arm_q[j]-start[j])<1e-6f);
+  expect_pose(AppTool_Sample(TOOL_PAYLOAD,0)->q,ready_pose);
+  float min_q[7],max_q[7];
+  memcpy(min_q,ready_pose,sizeof(min_q));
+  memcpy(max_q,ready_pose,sizeof(max_q));
   for (unsigned i=0;i<TOOL_AUTO_POSES;++i) {
     const ToolSample *p=AppTool_Sample(TOOL_PAYLOAD,i);
-    for (unsigned j=0;j<4;++j) assert(fabsf(p->q[j]-start[j])<1e-5f); /* window averages */
+    assert(p->slot==i && p->q[0]==0.f);
+    for (unsigned j=1;j<7;++j) {
+      min_q[j]=fminf(min_q[j],p->q[j]);
+      max_q[j]=fmaxf(max_q[j],p->q[j]);
+    }
     assert(fabsf(p->q[5])<1.4f+1e-5f);
   }
-  /* A torque offset the arm model does not know biases the model fit; an
-   * unloaded run from the same pose removes it. */
+  assert(max_q[1]-min_q[1]>.6f && max_q[3]-min_q[3]>.5f);
+  for (unsigned j=1;j<7;++j) assert(max_q[j]-min_q[j]>.4f);
+  /* Opposite hold errors and direction-dependent torque cancel in the mean. */
+  simulate_drag=1;
+  run_auto();
+  simulate_drag=0;
+  assert(s->preview && s->poses==TOOL_AUTO_POSES && s->rms<.002f);
+  assert(fabsf(s->proposed.mass_kg-true_tool.mass_kg)<.002f);
+  for (unsigned j=0;j<3;++j) assert(fabsf(s->proposed.com_m[j]-true_tool.com_m[j])<.001f);
+  expect_pose(AppTool_Sample(TOOL_PAYLOAD,0)->q,ready_pose);
+  /* A wrist-only error can be hidden by averaging over all seven joints. */
+  ToolSample wrist[TOOL_AUTO_POSES];
+  for (unsigned i=0;i<TOOL_AUTO_POSES;++i) {
+    wrist[i]=*AppTool_Sample(TOOL_PAYLOAD,i);
+    wrist[i].torque[6]+=(i&1U)?.2f:-.2f;
+  }
+  ArmToolProfile untouched=true_tool;
+  ToolFitReport report;
+  assert(ToolCalibration_Estimate(TOOL_PAYLOAD,wrist,TOOL_AUTO_POSES,&untouched,&report,NULL)==TOOL_BAD_FIT);
+  assert(report.valid && report.rms<.1f && report.issues==TOOL_CHECK_JOINT_RMS);
+  assert(report.rms_joint==6 && report.joint_rms>report.joint_limit);
+  assert(!memcmp(&untouched,&true_tool,sizeof(untouched)));
+
+  /* Full rank alone is insufficient when only J5 observes a parameter. */
+  ToolSample dependent[5]={0};
+  for (unsigned i=0;i<5;++i) {
+    dependent[i].q[1]=dependent[i].q[3]=1.57f;
+    dependent[i].q[4]=.25f*i-.5f;
+    true_torque(dependent[i].q,dependent[i].torque);
+  }
+  assert(ToolCalibration_Estimate(TOOL_PAYLOAD,dependent,5,&untouched,&report,NULL)==TOOL_BAD_FIT);
+  assert(report.valid && report.rms<.001f && report.issues==TOOL_CHECK_NO_REDUNDANCY);
+  assert(report.omitted_joint==4);
+
+  /* A fixed elbow bias can pass every RMS limit. Excluding J4 exposes it. */
+  const ArmNamedTool draft=*AppTool_Draft();
+  const ArmToolLibrary saved=*AppTool_Library();
+  const unsigned old_writes=writes;
+  torque_bias[3]=1.2f;
+  run_auto();
+  assert(s->state==TOOL_RESIDUAL && !s->preview && !s->split_valid && s->quality.valid);
+  assert(s->quality.issues==TOOL_CHECK_MASS_SHIFT && s->quality.omitted_joint==3);
+  assert(s->quality.mass_shift_kg>.29f && s->quality.mass_shift_kg>s->quality.mass_limit_kg);
+  assert(s->poses==TOOL_AUTO_POSES && AppTool_PointError(TOOL_PAYLOAD,0)>=0.f);
+  AppTool_Save(TOOL_PAYLOAD);
+  assert(!memcmp(&draft,AppTool_Draft(),sizeof(draft)));
+  assert(!memcmp(&saved,AppTool_Library(),sizeof(saved)) && writes==old_writes);
+  AppTool_Solve(TOOL_PAYLOAD); /* Recomputing from the list cannot bypass the checks. */
+  assert(!s->preview && s->quality.issues==TOOL_CHECK_MASS_SHIFT);
+
   const float bias[7]={.15f,-.4f,.25f,.12f,.05f,.03f,-.06f};
   memcpy(torque_bias,bias,sizeof(torque_bias));
-  run_auto(0);
-  assert(fabsf(s->proposed.mass_kg-.62f)>.01f || s->state!=TOOL_FIT_READY);
-  /* The baseline needs the bare flange active and no tool mounted. */
-  assert(!AppTool_AutoStart(1) && s->auto_result==TOOL_RUN_TOOL_ACTIVE);
-  assert(AppTool_Use(TOOL_FLANGE_ID)==TOOL_EDIT_OK);
-  tool_on=0;
-  run_auto(1);
-  assert(s->state==TOOL_BASELINE_READY && AppTool_BaselineReady());
-  for (unsigned j=0;j<7;++j) assert(fabsf(arm_q[j]-start[j])<1e-6f);
-  tool_on=1;
-  run_auto(0);
-  assert(s->state==TOOL_FIT_READY && s->paired && s->quality.rms<.01f);
-  assert(fabsf(s->proposed.mass_kg-.62f)<.003f);
-  for (unsigned j=0;j<3;++j) assert(fabsf(s->proposed.com_m[j]-true_tool.com_m[j])<.002f);
-  /* Away from the baseline's start it is not used. */
-  arm_q[0]+=.3f;publish_arm();
-  assert(!AppTool_BaselineReady());
-  run_auto(0);
-  assert(!s->paired);
+  run_auto();
+  assert(s->state==TOOL_RESIDUAL && !s->preview && s->quality.issues);
   memset(torque_bias,0,sizeof(torque_bias));
+  run_auto();
+  assert(s->state==TOOL_FIT_READY && s->preview && !s->quality.issues);
+  assert(fabsf(s->proposed.mass_kg-true_tool.mass_kg)<.003f);
+
+  /* Reject opposite approaches that do not reach the same measured pose.
+   * Do not publish a half pair or start the next offset. */
+  assert(AppTool_AutoStart());
+  advance_to_phase(TOOL_AUTO_SAMPLE_DOWN);
+  const unsigned before_pair_failure=move_count;
+  arm_q[3]+=.04f;
+  advance_to_phase(TOOL_AUTO_IDLE);
+  assert(s->auto_result==TOOL_RUN_PAIR && s->auto_detail==4);
+  assert(!s->preview && !s->poses && move_count==before_pair_failure);
+
+  /* Both endpoints can be within the 50 mrad arrival tolerance without
+   * making a useful approach. Simulate only 5 mrad of actual travel. */
+  assert(AppTool_AutoStart());
+  advance_to_phase(TOOL_AUTO_BELOW);
+  move_target[1]=ready_pose[1]-.04f;
+  advance_to_phase(TOOL_AUTO_INCREASING);
+  move_target[1]=ready_pose[1]-.035f;
+  const unsigned short_leg=move_count;
+  advance_to_phase(TOOL_AUTO_IDLE);
+  assert(s->auto_result==TOOL_RUN_PAIR && s->auto_detail==2);
+  assert(!s->preview && !s->poses && move_count==short_leg);
+
+  /* STOP must also interrupt either half of a pair and the way home. */
+  const ToolAutoPhase stages[]={TOOL_AUTO_APPROACH,TOOL_AUTO_BELOW,TOOL_AUTO_INCREASING,
+    TOOL_AUTO_SAMPLE_UP,TOOL_AUTO_ABOVE,TOOL_AUTO_DECREASING,TOOL_AUTO_SAMPLE_DOWN,
+    TOOL_AUTO_RETURN,TOOL_AUTO_HOLD,TOOL_AUTO_HOME};
+  for (unsigned i=0;i<sizeof(stages)/sizeof(stages[0]);++i) {
+    assert(AppTool_AutoStart());
+    advance_to_phase(stages[i]);
+    const unsigned issued=move_count;
+    if(stages[i]==TOOL_AUTO_HOLD) {
+      frames(TOOL_PAYLOAD,15);
+      motion.owned=0;motion.state=ARM_CANCELLED;
+      eth_udp_command.control_mode=DM_ETH_CONTROL_IDLE;
+    } else AppTool_AutoStop();
+    frames(TOOL_PAYLOAD,50);
+    assert(!AppTool_AutoActive() && move_count==issued && s->auto_result==TOOL_RUN_STOPPED);
+    assert(!s->preview && s->poses==0 && enabled);
+  }
+
+  /* A disturbed pause must restart the full dwell from fresh feedback. */
+  assert(AppTool_AutoStart());
+  advance_to_phase(TOOL_AUTO_HOLD);
+  frames(TOOL_PAYLOAD,20);
+  arm_q[1]+=.2f;
+  frame(TOOL_PAYLOAD);
+  memcpy(arm_q,ready_pose,sizeof(arm_q));
+  const uint32_t recovered=clock_ms;
+  advance_to_phase(TOOL_AUTO_HOME);
+  assert(clock_ms-recovered>=250U+TOOL_NEUTRAL_HOLD_MS);
+  advance_to_phase(TOOL_AUTO_IDLE);
+
+  /* Never proceed to home after a failed return or persistent position error. */
+  move_count=0;fail_move_at=AUTO_MOVES-1;
+  assert(AppTool_AutoStart());
+  advance_to_phase(TOOL_AUTO_IDLE);
+  assert(s->auto_result==TOOL_RUN_FAILED && move_count==AUTO_MOVES-1);
+  fail_move_at=0;
+  assert(AppTool_AutoStart());
+  advance_to_phase(TOOL_AUTO_HOLD);
+  unsigned held_count=move_count;
+  arm_q[1]+=.2f;publish_arm();
+  advance_to_phase(TOOL_AUTO_IDLE);
+  assert(s->auto_result==TOOL_RUN_UNSTEADY && move_count==held_count);
 
   /* STOP while moving: the run ends, the arm holds, its poses are dropped. */
   const unsigned before_ends=ends;
-  assert(AppTool_AutoStart(0));
-  frames(TOOL_PAYLOAD,40);
+  assert(AppTool_AutoStart());
+  frames(TOOL_PAYLOAD,100);
   assert(AppTool_AutoActive() && s->auto_pose>0);
   AppTool_CancelSample(TOOL_PAYLOAD);
   assert(!AppTool_AutoActive() && ends==before_ends+1 && s->state==TOOL_AUTO_STOPPED);
   assert(s->auto_result==TOOL_RUN_STOPPED && s->poses==0);
   /* A STOP from elsewhere (session cancelled) is reported the same way. */
-  assert(AppTool_AutoStart(0));
+  assert(AppTool_AutoStart());
   frames(TOOL_PAYLOAD,3);
   motion.owned=0;motion.state=ARM_CANCELLED;
   frames(TOOL_PAYLOAD,2);
   assert(!AppTool_AutoActive() && s->auto_result==TOOL_RUN_STOPPED);
   /* A failed move ends it with its reason. */
   move_count=0;fail_move_at=3;
-  assert(AppTool_AutoStart(0));
+  assert(AppTool_AutoStart());
   for (unsigned n=0;n<200 && AppTool_AutoActive();++n) frame(TOOL_PAYLOAD);
   assert(s->auto_result==TOOL_RUN_FAILED && s->auto_detail==(0x40|ARM_MOTOR_FAULT));
   fail_move_at=0;
   /* A refused move (the controller was not ready). */
   refuse_moves=1;
-  assert(AppTool_AutoStart(0));
+  assert(AppTool_AutoStart());
   frames(TOOL_PAYLOAD,2);
   assert(s->auto_result==TOOL_RUN_REFUSED && s->auto_detail==INFRABOT_REPLY_NOT_READY);
   refuse_moves=0;
   /* A pose that keeps moving (cable pull) ends the run. */
-  assert(AppTool_AutoStart(0));
+  assert(AppTool_AutoStart());
   for (unsigned n=0;n<400 && AppTool_AutoActive();++n) {
     frame(TOOL_PAYLOAD);
     if (motion.state==ARM_DONE) arm_q[6]+=(n&1)?.01f:-.01f;
@@ -342,7 +526,7 @@ static void auto_test(void)
   /* The LCD keeps the session fed while the routine runs. */
   assert(feeds>0);
   /* Editing a tool, library actions and solving wait for the routine. */
-  assert(AppTool_AutoStart(0));
+  assert(AppTool_AutoStart());
   assert(AppTool_Use(TOOL_FLANGE_ID)==TOOL_EDIT_BUSY && !AppTool_DeleteSample(TOOL_PAYLOAD,0));
   AppTool_AutoStop();
   assert(!AppTool_AutoActive());
@@ -476,6 +660,23 @@ int main(void)
   float qs[8][7];
   for (unsigned i=0;i<8;++i) memcpy(qs[i],s[i].q,sizeof(qs[i]));
   assert(ToolCalibration_PayloadSpread((const float (*)[7])qs,8)>.05f);
+  /* One LCD-owned buffer is reused across preflight, TCP, full payload,
+   * and half fits. Previous calculations must not leak into the next. */
+  ToolFitWorkspace work;
+  memset(&work,0xa5,sizeof(work));
+  assert(ToolCalibration_PayloadSpreadWithWorkspace(&work,(const float (*)[7])qs,8)==
+         ToolCalibration_PayloadSpread((const float (*)[7])qs,8));
+  for (unsigned pass=0;pass<4;++pass) {
+    const ToolCalibrationKind kind=(pass&1U) ? TOOL_PAYLOAD : TOOL_TCP;
+    const unsigned n=pass==3 ? 5 : 8;
+    ArmToolProfile from_scratch={0}, reused={0};
+    ToolFitReport a,b;
+    float ea[8],eb[8];
+    assert(ToolCalibration_Estimate(kind,s,n,&from_scratch,&a,ea)==TOOL_OK);
+    assert(ToolCalibration_EstimateWithWorkspace(&work,kind,s,n,&reused,&b,eb)==TOOL_OK);
+    assert(!memcmp(&from_scratch,&reused,sizeof(reused)) && !memcmp(ea,eb,n*sizeof(float)));
+    assert(a.rms==b.rms && a.mass_shift_kg==b.mass_shift_kg && a.issues==b.issues);
+  }
   for (unsigned i=1;i<8;++i) memcpy(qs[i],qs[0],sizeof(qs[i]));
   assert(ToolCalibration_PayloadSpread((const float (*)[7])qs,8)<.01f);
   assert(ToolCalibration_PayloadSpread((const float (*)[7])qs,4)==0.f);
@@ -490,6 +691,6 @@ int main(void)
   assert(ToolCalibration_Fit(TOOL_PAYLOAD,s,8,&fit,&rms)==TOOL_POSE_SPREAD);
   s[0].torque[0]=NAN;
   assert(ToolCalibration_Fit(TOOL_PAYLOAD,s,8,&fit,&rms)==TOOL_BAD_FIT);
-  puts("tool calibration: pivot, known load, one-tap TCP, automatic payload (model and unloaded baseline),"
+  puts("tool calibration: pivot, known load, one-tap TCP, automatic payload (neutral, 10 pairs, neutral, zero),"
        " stop/fail/refuse, library while held, flash on disable, rejection OK");
 }

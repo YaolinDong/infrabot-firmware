@@ -10,18 +10,27 @@ typedef enum {
   TOOL_AUTO_RUNNING,   /* automatic payload routine moving or sampling */
   TOOL_AUTO_STOPPED,   /* the routine was stopped, or a move or a sample failed */
   TOOL_AUTO_REFUSED,   /* the routine starts from a settled, enabled IDLE hold */
-  TOOL_BASELINE_READY  /* unloaded run done: mount the tool, keep the pose */
+  TOOL_LOADED_HOLD     /* manual point would inherit non-bare feed-forward */
 } AppToolState;
 
-/* Automatic payload identification: J5-J7 poses around the start pose. */
-enum { TOOL_AUTO_POSES = 10, TOOL_TCP_POINTS = 4 };
-#define TOOL_AUTO_SPEED_RAD_S 0.4f
+/* Each completed pose averages two approaches with the same tool fitted. */
+enum { TOOL_AUTO_POSES = 10, TOOL_TCP_POINTS = 4, TOOL_NEUTRAL_HOLD_MS = 1000 };
+#define TOOL_TRANSIT_SPEED_RAD_S 0.3f
+#define TOOL_SAMPLE_SPEED_RAD_S 0.15f
+#define TOOL_APPROACH_RAD 0.08726646f  /* 5 degrees on J2-J7 */
+#define TOOL_PAIR_TOLERANCE_RAD 0.03f
+typedef enum {
+  TOOL_AUTO_IDLE, TOOL_AUTO_APPROACH,
+  TOOL_AUTO_BELOW, TOOL_AUTO_INCREASING, TOOL_AUTO_SAMPLE_UP,
+  TOOL_AUTO_ABOVE, TOOL_AUTO_DECREASING, TOOL_AUTO_SAMPLE_DOWN,
+  TOOL_AUTO_RETURN, TOOL_AUTO_HOLD, TOOL_AUTO_HOME
+} ToolAutoPhase;
 /* Why the last automatic run ended; detail is the AppLocalMoveReply result
  * (REFUSED) or 0x40 | the ARM_* reason of the failed move (FAILED). */
 typedef enum {
   TOOL_RUN_OK, TOOL_RUN_STOPPED, TOOL_RUN_REFUSED, TOOL_RUN_FAILED, TOOL_RUN_UNSTEADY,
-  TOOL_RUN_POSE,       /* the wrist poses from here would not condition the fit */
-  TOOL_RUN_TOOL_ACTIVE /* an unloaded run needs Flange active */
+  TOOL_RUN_POSE, /* invalid pose, approach or insufficient spread */
+  TOOL_RUN_PAIR  /* approaches disagreed, detail is the 1-based joint */
 } ToolRunResult;
 
 typedef struct {
@@ -33,7 +42,6 @@ typedef struct {
   ToolFitReport quality;
   float validation_m, half_mass[2];
   uint8_t verified, split_valid;
-  uint8_t paired;      /* the fit subtracted measured unloaded torques */
   uint8_t auto_pose;   /* routine progress: poses recorded of TOOL_AUTO_POSES */
   uint8_t auto_result; /* ToolRunResult of the last run */
   uint8_t auto_detail;
@@ -97,14 +105,11 @@ void AppTool_Solve(ToolCalibrationKind kind);
 void AppTool_Reset(ToolCalibrationKind kind);
 void AppTool_Save(ToolCalibrationKind kind);
 
-/* Automatic payload identification from a settled, enabled IDLE hold: the
- * MCU turns J5-J7 through TOOL_AUTO_POSES poses around the start pose (J1-J4
- * stay), samples each, returns to the start and fits mass and centre of mass.
- * empty=1 runs the same poses without a tool as the unloaded baseline of the
- * next run from this pose.  Returns 0 (state says why) when refused. */
-int AppTool_AutoStart(int empty);
+/* Use bare-arm feed-forward throughout. Enter neutral, approach each pose
+ * twice from opposite sides, return to neutral and dwell, then go to zero.
+ * The saved and active tool profiles are not changed by this routine. */
+int AppTool_AutoStart(void);
+ToolAutoPhase AppTool_AutoPhase(void);
 /* A controlled stop while moving; the drives stay enabled and hold. */
 void AppTool_AutoStop(void);
 int AppTool_AutoActive(void);
-/* An unloaded baseline exists for the pose the arm now holds. */
-int AppTool_BaselineReady(void);

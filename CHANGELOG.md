@@ -2,8 +2,11 @@
 
 ## Unreleased
 
-- **Tool calibration, simplified.** Payload identification is one button: from a still IDLE hold the MCU turns J5–J7 through 10 wrist poses (J1–J4 stay), samples each, returns and fits mass and centre of mass. An optional unloaded run from the same pose gives a paired fit for light tools. The hand-guided pose list and the separate unloaded-pairing page are gone from the main flow.
-- The routine runs as an MCU-local NRT joint session with the gravity model's torque at each commanded pose. PC moves are refused while it runs, and a PC mode switch cannot end it between moves. STOP, a drive fault or a lost LCD feed (0.5 s) make the usual controlled stop; the arm is never disabled.
+- Fixed an LCD task stack overflow that could freeze the controller after the final payload move. The task now has 8 KiB of stack, uses a separate QR workspace and reports its minimum free stack after identification.
+
+- **Automatic payload identification moves the shoulder, elbow and wrist.** Keep the tool mounted. The arm enters the H7C `ready` pose, approaches 10 poses from both directions with J1 fixed and averages each pair to reduce friction bias. Both readings are available in the MCU log. The arm returns to `ready`, holds still for one second, then moves J1–J7 to their calibrated zero. Check clearance along the entire path, including the folded position, before starting.
+- Automatic identification uses bare-arm gravity feed-forward throughout the local MIT joint session. The selected tool and TCP stay unchanged. PC moves and mode changes are refused during the session. STOP, a drive fault or loss of the LCD heartbeat cancels the remaining moves, including the return to zero.
+- Payload fits now check per-joint torque errors and repeat the fit with each joint omitted. The display keeps samples for review and blocks rejected results from entering a tool draft. Manual capture also checks for extra feed-forward retained from an earlier hold.
 - TCP points record with one tap from hand-guiding: the arm holds, samples once still, and hand-guides again for the next point. Four points by default.
 - A tool takes effect at once while J1–J7 hold still in IDLE, or while disabled; "Save and use" replaces the separate save and activate steps. Library changes reach flash when every drive is disabled, because a write to bank 2 would stall the image running from it. Before, every tool save needed the arm supported and all drives disabled.
 

@@ -35,9 +35,12 @@
  * it only uses their idle time; above status/panel/LCD so it keeps up. */
 #define DM_LOG_TASK_STACK           1024U
 #define DM_LOG_TASK_PRIORITY        4U
-/* RGB LCD (app_lcd.c).  Below the status task so drawing never delays
- * control, Ethernet or the UART status line. */
+/* RGB LCD (app_lcd.c). Base UI stack plus the synchronous calibration path.
+ * The original 1024 words alone overflowed in the Jacobian during a fit.
+ * All stack sizes are in 32-bit FreeRTOS words. */
 #define DM_LCD_TASK_STACK           1024U
+enum { DM_LCD_TOOL_STACK_WORDS = 1024U,
+       DM_LCD_TOTAL_STACK_WORDS = DM_LCD_TASK_STACK + DM_LCD_TOOL_STACK_WORDS };
 #define DM_LCD_TASK_PRIORITY        1U
 /* UI task uses fractional tick periods (33/33/34 ms at a 1 kHz tick). */
 #define DM_LCD_FRAME_RATE_HZ        30U

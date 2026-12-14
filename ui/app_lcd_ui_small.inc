@@ -12,7 +12,7 @@
  * switch inside the page.  All text is the native 8x16 font at 1:1; in
  * Chinese (Settings / LANGUAGE) a character is a 16x16 glyph, two columns.
  *
- * Only reached when UI_SMALL; the 5in layout does not use anything here.
+ * The tool workflow shares the bar and drawing primitives on the 4.3in panel.
  * Runs in the low-priority LCD task like the rest of the UI: it reads shared
  * state and posts requests (AppLocalControl_Request), never drives motors. */
 
@@ -86,15 +86,15 @@ static const char *const small_titles[SP_COUNT] = {
 
 static const uint8_t small_view_count[SP_COUNT] = {
   [SP_3D] = 2U, [SP_GRAVITY] = 2U, [SP_NETWORK] = 2U, [SP_CART_IMP] = 2U,
-  [SP_JOINT_ADM] = 3U, [SP_CART_ADM] = 4U, [SP_SETTINGS] = 4U};
-static const char *const small_view_names[SP_COUNT][4] = {
+  [SP_JOINT_ADM] = 3U, [SP_CART_ADM] = 4U, [SP_SETTINGS] = 5U};
+static const char *const small_view_names[SP_COUNT][5] = {
   [SP_3D] = {"MODEL", "RENDER"},
   [SP_GRAVITY] = {"CONTROL", "DETAILS"},
   [SP_NETWORK] = {"EDIT", "STATUS"},
   [SP_CART_IMP] = {"PARAMS", "LIVE"},
   [SP_JOINT_ADM] = {"PARAMS", "SHARED", "LIVE"},
   [SP_CART_ADM] = {"PARAMS", "SHARED", "ELBOW", "LIVE"},
-  [SP_SETTINGS] = {"LANGUAGE", "ABOUT", "MOTORS", "PD"}};
+  [SP_SETTINGS] = {"LANGUAGE", "ABOUT", "MOTORS", "PD", "TOOLS"}};
 
 /* Menu tiles in display order: two columns, five rows. */
 static const uint8_t small_menu_pages[10] = {
@@ -114,7 +114,8 @@ static const uint8_t small_enter_action[SP_COUNT] = {
 typedef enum
 {
   SA_NONE, SA_BACK, SA_STOP, SA_TILE, SA_VIEW, SA_ENABLE, SA_DISABLE, SA_RESUME,
-  SA_ENTER, SA_FREE, SA_LOCK, SA_BIAS, SA_VIEW3D, SA_KEY, SA_LANGUAGE
+  SA_ENTER, SA_FREE, SA_LOCK, SA_BIAS, SA_VIEW3D, SA_KEY, SA_LANGUAGE, SA_TOOL, SA_LIBRARY, SA_TOOL_VIEW,
+  SA_TOOL_NEW, SA_TOOL_PROFILE
 } SmallAction;
 
 typedef struct
@@ -139,6 +140,7 @@ typedef struct
   SmallButton buttons[S_BUTTONS];
   uint8_t count, pressed;              /* pressed: index into buttons, UINT8_MAX = none */
   uint8_t health_drawn, heartbeat_drawn;
+  uint16_t title_end;
   uint8_t indicator_drawn[2];          /* mode buttons as last drawn */
   uint8_t bias_drawn;
   uint8_t param, param_drawn;          /* selected row of the page's parameter list */
@@ -357,7 +359,10 @@ static void SmallUi_Pose(char xyz[3][16], char rpy[3][16])
   ArmIkPose pose;
   for (unsigned i = 0U; i < ARM_IK_AXES; ++i)
     q[i] = (dm_motors[i].position - dm_motor_runtime.zero_offset[i]) * DM_MOTOR_DIRECTION(i);
-  ArmIk_Forward(q, &pose);
+  if (small_ui.page==SP_3D) {
+    const ArmToolProfile *tool=&displayed_tool()->profile;
+    ArmIk_ToolPose(q,tool->tcp_m,tool->rpy_rad,&pose,NULL,NULL);
+  } else ArmIk_Forward(q,&pose);
   for (unsigned i = 0U; i < 3U; ++i) AppLcdUi_Fixed(xyz[i], 16, pose.position[i] * 1000.0f, 1U);
   const float (*r)[3] = pose.rotation;
   AppLcdUi_Fixed(rpy[0], 16, atan2f(r[2][1], r[2][2]) * 57.2957795f, 1U);
@@ -404,16 +409,22 @@ static const char *SmallUi_HealthName(uint8_t kind)
   return kind < sizeof(names) / sizeof(names[0]) ? names[kind] : "?";
 }
 
-static void SmallUi_DrawTopStatic(void)
+/* Pass a subpage title for tools. Live state and health share the same
+ * available area, even if the parent happens to be a different page. */
+static void SmallUi_DrawTopStatic(const char *title)
 {
   AppLcd_FillRect(0U, 0U, 480U, S_TOP_H, S_BAR);
   AppLcd_FillRect(0U, S_TOP_H, 480U, 1U, S_LINE);
-  if (small_ui.page == SP_MENU)
+  if (!title && small_ui.page == SP_MENU) {
     SmallUi_Label(8U, 9U, small_titles[SP_MENU], S_ACCENT, S_BAR);
+    small_ui.title_end=80U;
+  }
   else
   {
+    if (!title) title=SmallUi_Tr(small_titles[small_ui.page]);
     SmallUi_PutButton(S_BACK_X, S_BAR_BTN_Y, S_BACK_W, S_BAR_BTN_H, SA_BACK, 0U, "<", S_BUTTON, S_TEXT);
-    SmallUi_Label(S_TITLE_X, 9U, SmallUi_Tr(small_titles[small_ui.page]), S_TEXT, S_BAR);
+    SmallUi_Label(S_TITLE_X, 9U, title, S_TEXT, S_BAR);
+    small_ui.title_end=(uint16_t)(S_TITLE_X+SmallUi_Width(title)+4U);
   }
   SmallUi_PutButton(S_STOP_X, S_BAR_BTN_Y, S_STOP_W, S_BAR_BTN_H, SA_STOP, 0U, TR("STOP"), S_STOP, S_TEXT);
 }
@@ -434,8 +445,7 @@ static void SmallUi_DrawTopLive(const AppTasksStatusSnapshot *s, uint8_t stop_re
   if (!slot->valid || strcmp(slot->text, state) != 0 || slot->fg != state_color || small_ui.health_drawn != health)
   {
     /* From just after the title (Chinese titles are shorter) to STOP. */
-    const uint16_t area_x = small_ui.page == SP_MENU ? 80U :
-      (uint16_t)(S_TITLE_X + SmallUi_Width(SmallUi_Tr(small_titles[small_ui.page])) + 4U);
+    const uint16_t area_x = small_ui.title_end;
     AppLcd_FillRect(area_x, 4U, (uint16_t)(S_STOP_X - 4U - area_x), 26U, S_BAR);
     SmallUi_Label(word_x, 9U, word, health_color, S_BAR);
     const uint16_t chip_w = (uint16_t)(SmallUi_Width(state) + 16U);
@@ -1250,6 +1260,7 @@ static uint8_t SmallUi_Draw3d(uint8_t enter)
       SmallUi_PutButton(402U, 102U, 74U, 26U, SA_VIEW3D, APP_LCD3D_VIEW_TOP, TR("TOP"), S_BUTTON, S_TEXT);
     }
     const uint32_t start = DWT->CYCCNT;
+    AppLcd3d_SetTool(&displayed_tool()->profile);
     drawn = AppLcd3d_Render(0U, S_3D_Y, S_3D_W, S_3D_H);
     if (drawn)
     {
@@ -1264,13 +1275,16 @@ static uint8_t SmallUi_Draw3d(uint8_t enter)
   ui_3d_text_tick = now;
   char xyz[3][16], rpy[3][16];
   SmallUi_Pose(xyz, rpy);
-  SmallUi_Text(SS_SIDE(0U), 328U, 136U, 18U, "TCP mm", S_ACCENT, S_BG);
+  SmallUi_Text(SS_SIDE(0U),328,136,18,"TCP mm",S_ACCENT,S_BG);
   for (unsigned i = 0U; i < 3U; ++i)
     SmallUi_Textf(SS_SIDE(1U + i), 328U, (uint16_t)(154U + i * 18U), 18U, S_TEXT, S_BG, "%c %9s", "XYZ"[i], xyz[i]);
   if (small_ui.view == 0U)
   {
-    SmallUi_Textf(SS_SIDE(4U), 328U, 214U, 18U, S_DIM, S_BG, TR("draw %lu us"), (unsigned long)ui_3d_us);
-    SmallUi_Textf(SS_SIDE(5U), 328U, 232U, 18U, S_DIM, S_BG, TR("max  %lu us"), (unsigned long)ui_3d_max_us);
+    if (enter) {
+      char name[24];
+      snprintf(name,sizeof(name),"%s %s",TR("Tool"),displayed_tool()->name);
+      SmallUi_PutButton(324,212,152,32,SA_TOOL_VIEW,0,name,S_BUTTON,S_TEXT);
+    }
     SmallUi_Text(SS_SIDE(6U), 328U, 250U, 18U, TR("Drag to rotate"), S_DIM, S_BG);
     return drawn;
   }
@@ -1446,6 +1460,30 @@ static void SmallUi_DrawLanguage(uint8_t enter)
 static void SmallUi_DrawSettings(uint8_t enter)
 {
   if (enter) SmallUi_Card(4U, 72U, 472U, 196U, NULL);
+  if (small_ui.view == 4U) {
+    const ArmToolLibrary *lib=AppTool_Library();
+    const ArmNamedTool *active=&lib->applied;
+    const float *tcp=active->profile.tcp_m;
+    SmallUi_Textf(SS_ROW(0),12U,80U,57U,S_ACCENT,S_CARD,"%s   %s    %ld g",
+                  TR("Active tool"),lib->active==TOOL_FLANGE_ID?TR("Flange"):active->name,
+                  lroundf(active->profile.mass_kg*1000));
+    SmallUi_Textf(SS_ROW(1),12U,103U,57U,S_TEXT,S_CARD,
+                  "TCP mm    X %ld    Y %ld    Z %ld",lroundf(tcp[0]*1000),
+                  lroundf(tcp[1]*1000),lroundf(tcp[2]*1000));
+    const char *note=AppTool_FlashFailed()?TR("Flash save failed"):
+      AppTool_Unsaved()?TR("Tool changes pending. Flash writes when disabled"):
+      lib->active==TOOL_FLANGE_ID?TR("Select or create a tool to calibrate"):TR("Calibrate active tool");
+    SmallUi_Text(SS_ROW(2),12U,183U,57U,note,AppTool_FlashFailed()?S_RED:AppTool_Unsaved()?S_YELLOW:S_DIM,S_CARD);
+    if (enter) {
+      SmallUi_PutButton(12,129,143,42,SA_TOOL_PROFILE,0,TR("Tool profile"),S_BUTTON,S_TEXT);
+      SmallUi_PutButton(161,129,158,42,SA_LIBRARY,0,TR("Tool library"),S_BUTTON,S_TEXT);
+      SmallUi_PutButton(325,129,143,42,SA_TOOL_NEW,0,TR("+ New tool"),S_BUTTON,S_TEXT);
+      SmallUi_PutButton(12,208,143,48,SA_TOOL,TOOL_PAYLOAD,TR("Payload ID"),S_START,S_TEXT);
+      SmallUi_PutButton(161,208,158,48,SA_TOOL,TOOL_TCP,TR("TCP calibration"),S_START,S_TEXT);
+      SmallUi_PutButton(325,208,143,48,SA_TOOL,TOOL_ORIENTATION,TR("TCP axes"),S_BUTTON,S_TEXT);
+    }
+    return;
+  }
   if (small_ui.view == 0U) { SmallUi_DrawLanguage(enter); return; }
   if (small_ui.view == 1U)
   {
@@ -1460,7 +1498,7 @@ static void SmallUi_DrawSettings(uint8_t enter)
     SmallUi_InfoLine(7U, dm_motor_runtime.profile_ready ? S_TEXT : S_ORANGE, TR("Profile %s"),
                      dm_motor_runtime.profile_ready ? TR("READY") : TR("NOT READY"));
     SmallUi_InfoLine(8U, S_DIM, TR("Firmware version = Git tag/revision (+dirty)"));
-    SmallUi_InfoLine(9U, S_DIM, TR("Parameters are RAM only; the language is saved in flash"));
+    SmallUi_InfoLine(9U, S_DIM, TR("Language and tool calibration are saved in flash"));
     SmallUi_InfoLine(10U, S_DIM, TR("Read only page"));
     SmallUi_InfoLine(11U, S_DIM, "");
     return;
@@ -1533,7 +1571,7 @@ static void SmallUi_EnterPage(void)
   memset(small_ui.dot_drawn, 0xFF, sizeof(small_ui.dot_drawn));
   for (unsigned i = 0U; i < UI_SLOT_COUNT; ++i) ui_slots[i].valid = 0U;
   AppLcd_FillRect(0U, 0U, AppLcd_PhysicalWidth(), AppLcd_PhysicalHeight(), S_BG);
-  SmallUi_DrawTopStatic();
+  SmallUi_DrawTopStatic(tool_return_arm && small_ui.page==SP_ARM ? TR("Arm / Back to tools"):NULL);
   SmallUi_DrawSegments();
   AppLcd3d_Invalidate();
 }
@@ -1574,6 +1612,12 @@ static uint8_t SmallUi_Press(uint8_t i)
   switch (b.action)
   {
     case SA_BACK:
+      if(tool_return_arm && small_ui.page==SP_ARM) {
+        small_ui.page=SP_SETTINGS;small_ui.view=4;
+        tool_return_arm=0;
+        tool_open=tool_redraw=1;
+        return 1U;
+      }
       small_ui.page = SP_MENU;
       small_ui.view = 0U;
       return 1U;
@@ -1602,6 +1646,11 @@ static uint8_t SmallUi_Press(uint8_t i)
     case SA_LOCK:    AppLocalControl_Request(APP_LOCAL_LOCK); break;
     case SA_BIAS:    AppAdmittance_SetBiasLearning(!AppAdmittance_BiasLearning()); break;
     case SA_VIEW3D:  AppLcd3d_SetView((AppLcd3dView)b.arg); break;
+    case SA_LIBRARY: OpenLibrary(0); break;
+    case SA_TOOL_VIEW: OpenLibrary(1); break;
+    case SA_TOOL_NEW: OpenNewTool(); break;
+    case SA_TOOL_PROFILE: OpenActiveTool(); break;
+    case SA_TOOL: OpenToolShortcut((ToolCalibrationKind)b.arg); break;
     case SA_LANGUAGE:
       if (SmallUi_SetLanguage(b.arg)) return 1U;
       break;

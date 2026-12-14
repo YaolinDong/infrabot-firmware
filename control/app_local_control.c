@@ -11,6 +11,7 @@
 #include "app_safety.h"
 #include "app_gravity.h"
 #include "app_motion.h"
+#include "arm_gravity.h"
 #include <math.h>
 
 _Static_assert(APP_LOCAL_ACTIONS<=16U,"local request bitmask capacity");
@@ -18,6 +19,57 @@ static volatile uint16_t requests;
 static AppLocalControlStatus status;
 static uint8_t preparing, enabling;
 uint8_t AppLocalControl_SetupPending(void){return preparing || enabling;}
+
+/* One queued local move (LCD -> control task) and its reply. */
+static volatile uint8_t move_pending, end_pending;
+static float move_target[DM_ARM_MOTOR_COUNT], move_speed;
+static uint32_t previous_move;
+static AppLocalMoveReply move_reply;
+
+uint8_t AppLocalControl_RequestMove(const float target[7], float speed, uint32_t previous_id)
+{
+  platform_enter_critical();
+  const uint8_t free = !move_pending && !end_pending;
+  if (free) {
+    for (unsigned i = 0; i < DM_ARM_MOTOR_COUNT; ++i) move_target[i] = target[i];
+    move_speed = speed;
+    previous_move = previous_id;
+    move_pending = 1U;
+    ++move_reply.requested;
+  }
+  platform_exit_critical();
+  return free;
+}
+void AppLocalControl_EndMoves(void)
+{
+  platform_enter_critical(); end_pending = 1U; platform_exit_critical();
+}
+void AppLocalControl_MoveReply(AppLocalMoveReply *out)
+{
+  platform_enter_critical(); *out = move_reply; platform_exit_critical();
+}
+/* A STOP or DISABLE answers a queued move instead of starting it. */
+static void drop_moves(void)
+{
+  platform_enter_critical();
+  if (move_pending) {
+    move_pending = 0U;
+    move_reply.processed = move_reply.requested;
+    move_reply.id = 0U;
+    move_reply.result = INFRABOT_REPLY_BUSY;
+  }
+  platform_exit_critical();
+}
+/* The only local move client is payload ID. Use the same bare-arm model for
+ * every leg and dwell as for the fit. Never change the active tool or TCP. */
+static int payload_move_torque(const float q[DM_ARM_MOTOR_COUNT], float torque[DM_ARM_MOTOR_COUNT])
+{
+  static const float limit[DM_ARM_MOTOR_COUNT] = DM_ARM_TORQUE_LIMIT_NM;
+  if (!ArmGravity_BareStatic(q,torque)) return 0;
+  for (unsigned i = 0; i < DM_ARM_MOTOR_COUNT; ++i)
+    torque[i] = fminf(fmaxf(torque[i], -.85f*limit[i]), .85f*limit[i]);
+  return 1;
+}
 
 void AppLocalControl_Request(uint8_t action)
 {
@@ -42,6 +94,7 @@ static uint8_t arm_enabled(void)
 }
 static void cancel_setup(void)
 {
+  drop_moves();
   if (preparing) AppDamiao_Cancel();
   preparing = enabling = 0U;
   AppEnable_CancelAndHold();
@@ -110,6 +163,119 @@ static void enable_arm(void)
   AppSafety_Clear();
   enabling=1U; result(0U,APP_LOCAL_ENABLING);
 }
+/* The gains of the hold the move starts from; the template where a drive
+ * reports none the planner accepts. */
+static float move_gain(float value, float fallback, float max)
+{
+  return isfinite(value) && value > 0.0f && value <= max ? value : fallback;
+}
+static uint8_t start_move(uint32_t *id)
+{
+  static const float kp[DM_ARM_MOTOR_COUNT] = {DM_MIT_KP_8009P, DM_MIT_KP_8009P, DM_MIT_KP_4340P,
+    DM_MIT_KP_4340P, DM_MIT_KP_4310, DM_MIT_KP_4310, DM_MIT_KP_4310};
+  static const float kd[DM_ARM_MOTOR_COUNT] = {DM_MIT_KD_8009P, DM_MIT_KD_8009P, DM_MIT_KD_4340P,
+    DM_MIT_KD_4340P, DM_MIT_KD_4310, DM_MIT_KD_4310, DM_MIT_KD_4310};
+  if (!dm_motor_runtime.zero_valid || !arm_enabled() || AppFdcan_BusFault()) return INFRABOT_REPLY_NOT_READY;
+  /* POS_VEL drives cannot apply the calibration feed-forward. */
+  for (unsigned i=0; i<DM_ARM_MOTOR_COUNT; ++i)
+    if (eth_udp_command.motor_mode[i]!=DM_ETH_MODE_MIT) return INFRABOT_REPLY_MISMATCH;
+  if (AppSafety_Braking() || AppSafety_Stopping() || AppGravity_Owned() || AppEnable_InProgress() ||
+      eth_maintenance.pending || eth_maintenance.waiting || eth_maintenance.profile_pending)
+    return INFRABOT_REPLY_BUSY;
+  if (!isfinite(move_speed) || move_speed <= 0.0f || move_speed > DM_ARM_MAX_SPEED_RAD_S)
+    return INFRABOT_REPLY_INVALID;
+  /* A STOP between the LCD observing DONE and posting the next waypoint
+   * must never turn that waypoint into a new run from IDLE. */
+  if (previous_move) {
+    AppMotionLocalStatus last;
+    AppMotion_LocalStatus(&last);
+    if (!last.owned || last.id!=previous_move || last.state!=ARM_DONE)
+      return INFRABOT_REPLY_MISMATCH;
+  } else if (eth_udp_command.control_mode!=DM_ETH_CONTROL_IDLE) return INFRABOT_REPLY_MISMATCH;
+  uint8_t switched = 0U;
+  /* The hold's feed-forward, which the mode switch clears. */
+  float hold_torque[DM_ARM_MOTOR_COUNT];
+  for (unsigned i = 0; i < DM_ARM_MOTOR_COUNT; ++i) hold_torque[i] = eth_udp_command.target_torque[i];
+  if (eth_udp_command.control_mode == DM_ETH_CONTROL_IDLE) {
+    /* Like hand-guiding: only an operator or stream stop is acknowledged
+     * here; a fault stop needs inspection and a re-enable. */
+    InfrabotSafetyStatus stop = {0};
+    AppSafety_Report(&stop);
+    if (!AppSafety_Resumable(stop.stop_reason)) return INFRABOT_REPLY_NOT_READY;
+    const uint8_t code = AppControlMode_Switch(DM_ETH_CONTROL_NRT_JOINT);
+    if (code) return code;
+    switched = 1U;
+  } else if (eth_udp_command.control_mode != DM_ETH_CONTROL_NRT_JOINT || !AppMotion_LocalOwned())
+    return INFRABOT_REPLY_MISMATCH;
+  ArmMoveCommand c = {0};
+  c.timeout_ms = 60000U;
+  c.dwell_ms = 300U;
+  /* Arrival allows the PD error of a tool the model does not know yet. */
+  c.position_tolerance = 0.05f;
+  c.velocity_tolerance = 0.05f;
+  for (unsigned i = 0; i < DM_ARM_MOTOR_COUNT; ++i) {
+    c.target[i] = move_target[i];
+    c.velocity_max[i] = move_speed;
+    c.acceleration_max[i] = 1.0f;
+    c.kp[i] = move_gain(eth_udp_command.target_kp[i], kp[i], 500.0f);
+    c.kd[i] = move_gain(eth_udp_command.target_kd[i], kd[i], 5.0f);
+  }
+  const uint8_t result = AppMotion_StartLocal(&c, payload_move_torque, AppEnable_InProgress(), id);
+  if (result != ARM_OK && switched) {
+    /* Back to the hold this request started from, watched locally, in the
+     * same tick: no frame without its feed-forward reaches the drives. */
+    (void)AppControlMode_Switch(DM_ETH_CONTROL_IDLE);
+    for (unsigned i = 0; i < DM_ARM_MOTOR_COUNT; ++i) eth_udp_command.target_torque[i] = hold_torque[i];
+    AppSafety_SetLocalHold(1U);
+  }
+  return result == ARM_OK ? 0U : (uint8_t)(0x80U | result);
+}
+/* Ends the session into a local IDLE hold that keeps the last command and
+ * its gravity feed-forward (a mode switch would clear the feed-forward, and
+ * the arm would sag by it).  An arrived move just hands over; one still moving
+ * makes a controlled stop; a failed one has had its stop and is released. */
+static void end_moves(void)
+{
+  if (AppMotion_LocalOwned()) {
+    AppMotionLocalStatus moving;
+    AppMotion_LocalStatus(&moving);
+    if (moving.state == ARM_DONE && AppMotion_EndLocal()) {
+      platform_enter_critical();
+      eth_udp_command.control_mode = DM_ETH_CONTROL_IDLE;
+      eth_udp_command.cartesian_target_valid = 0U;
+      eth_udp_command.sequence_valid = 0U;
+      eth_udp_command.last_tick = platform_now_ms();
+      for (unsigned i = 0; i < DM_ARM_MOTOR_COUNT; ++i) eth_udp_command.target_velocity[i] = 0.0f;
+      platform_exit_critical();
+    } else if (moving.state == ARM_FAILED) (void)AppMotion_ReleaseHold();
+    else {
+      AppSafety_SetLocalHold(1U);
+      AppSafety_Stop(INFRABOT_STOP_REQUESTED, INFRABOT_NO_JOINT, 0U);
+    }
+  }
+  /* The stop that ended it may have come from a PC or a fault, in NRT mode:
+   * the hold that follows is the screen's. */
+  if (eth_udp_command.control_mode == DM_ETH_CONTROL_IDLE) AppSafety_SetLocalHold(1U);
+}
+static void process_moves(void)
+{
+  platform_enter_critical();
+  const uint8_t end = end_pending, start = move_pending && !end;
+  end_pending = 0U;
+  if (end) move_pending = 0U;
+  platform_exit_critical();
+  if (end) { end_moves(); return; }
+  if (!start) return;
+  uint32_t id = 0U;
+  const uint8_t result = start_move(&id);
+  platform_enter_critical();
+  move_pending = 0U;
+  move_reply.processed = move_reply.requested;
+  move_reply.id = result ? 0U : id;
+  move_reply.result = result;
+  platform_exit_critical();
+}
+
 void AppLocalControl_Process(void)
 {
   platform_enter_critical(); const uint16_t req=requests; requests=0U; platform_exit_critical();
@@ -145,6 +311,7 @@ void AppLocalControl_Process(void)
     if (AppEnable_InProgress()) return;
     enabling=0U; result(arm_enabled() ? 0U : 7U,APP_LOCAL_ENABLED);
   }
+  process_moves();
   if (req & (1U<<APP_LOCAL_ENABLE)) { status.action=APP_LOCAL_ENABLE; enable_arm(); }
   else if (req & (1U<<APP_LOCAL_RESUME)) {
     status.action=APP_LOCAL_RESUME; result(resume(),APP_LOCAL_RESUMED);
@@ -156,6 +323,17 @@ void AppLocalControl_Process(void)
     const uint8_t cart=(req & (1U<<APP_LOCAL_CART_IMP))!=0U;
     status.action=cart?APP_LOCAL_CART_IMP:APP_LOCAL_JOINT_IMP;
     result(AppControlMode_Switch(cart?DM_ETH_CONTROL_CARTESIAN_IMPEDANCE:DM_ETH_CONTROL_JOINT_IMPEDANCE),APP_LOCAL_RESUMED);
+  } else if (req & (1U << APP_LOCAL_TOOL_FREE)) {
+    /* A calibration tap is valid only from an enabled stationary hold.
+     * Recheck in the motor task: the LCD can be one frame behind a stop. */
+    InfrabotSafetyStatus stop = {0};
+    AppSafety_Report(&stop);
+    status.action = APP_LOCAL_TOOL_FREE;
+    uint8_t code = INFRABOT_REPLY_NOT_READY;
+    if (eth_udp_command.control_mode == DM_ETH_CONTROL_IDLE &&
+        !AppSafety_Stopping() && AppSafety_Resumable(stop.stop_reason))
+      code = AppControlMode_Switch(DM_ETH_CONTROL_GRAVITY_FREE);
+    result(code, APP_LOCAL_RESUMED);
   } else if (req & ((1U<<APP_LOCAL_FREE)|(1U<<APP_LOCAL_LOCK))) {
     const uint8_t lock=(req & (1U<<APP_LOCAL_LOCK))!=0U;
     status.action=lock ? APP_LOCAL_LOCK : APP_LOCAL_FREE;

@@ -5,6 +5,7 @@
 #include "FreeRTOS.h"
 void vTaskDelayUntil(TickType_t *last_wake, TickType_t period);
 TickType_t xTaskGetTickCount(void);
+unsigned uxTaskGetStackHighWaterMark(void *task);
 void vTaskDelay(TickType_t ticks);
 BaseType_t xTaskCreate(void (*task)(void *),const char *name,unsigned stack,void *argument,
                       unsigned priority,void *handle);

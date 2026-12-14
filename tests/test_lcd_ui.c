@@ -126,7 +126,14 @@ const char *AppLocalControl_Message(const AppLocalControlStatus *s) {
 }
 static uint8_t mock_status=ROBOT_STATUS_IDLE_HOLD;
 uint8_t RobotController_OperationalStatus(void) { return mock_status; }
-const char *RobotController_StatusName(uint8_t status) { (void)status; return "IDLE_HOLD"; }
+const char *RobotController_StatusName(uint8_t status) {
+  switch(status) {
+    case ROBOT_STATUS_IDLE_HOLD: return "IDLE_HOLD";
+    case ROBOT_STATUS_NRT_JOINT: return "NRT_JOINT";
+    case ROBOT_STATUS_GRAVITY_FREE: return "GRAVITY_FREE";
+    default: return SmallUi_StateName(status);
+  }
+}
 uint8_t AppSafety_TorqueLimitMask(void) { return 0; }
 static InfrabotSafetyStatus mock_safety;
 void AppSafety_Report(InfrabotSafetyStatus *s) { *s=mock_safety; }
@@ -152,8 +159,11 @@ uint8_t AppPersist_SaveLanguage(uint8_t language) {
   if(!mock_save_ok) return 0;
   mock_language=language;mock_language_valid=1;return 1;
 }
-const char *AppTasks_MotorStateName(uint8_t state) { return state==0xAU ? "OVERCURRENT" : "ENABLED"; }
+const char *AppTasks_MotorStateName(uint8_t state) {
+  return state==0xAU ? "OVERCURRENT" : state==0 ? "DISABLED" : "ENABLED";
+}
 void AppLcd3d_Invalidate(void) {}
+void AppLcd3d_SetTool(const ArmToolProfile *p) { (void)p; }
 void AppLcd3d_Orbit(int16_t x,int16_t y) { (void)x; (void)y; }
 void AppLcd3d_SetView(AppLcd3dView view) { (void)view; }
 void AppLcd_FillRect(uint16_t x,uint16_t y,uint16_t w,uint16_t h,uint16_t color) {
@@ -195,6 +205,549 @@ static void save(const char *dir,const char *name) {
   fclose(out);
 
 }
+/* The widget tests exercise touch routing and display. Calibration math and
+ * sampling/commit transitions have their own integration test. */
+static AppToolStatus tool_mock;
+static ArmToolProfile tool_active_mock;
+static ArmToolLibrary tool_lib={.count=1,.active=0,.applied={.name="Tool 1",.revision=1},.tools={{.name="Tool 1",.revision=1}}};
+static const ArmNamedTool ui_flange={.name="Flange"};
+static unsigned ui_edit_id;
+static int ui_dirty;
+static ToolAxesMethod ui_method;
+uint32_t HAL_GetTick(void) {static uint32_t ms;return ++ms;}
+unsigned AppTool_Editing(void) {return ui_edit_id;}
+const ArmNamedTool *AppTool_Entry(unsigned id) {
+  return id==TOOL_FLANGE_ID?&ui_flange:id<tool_lib.count?&tool_lib.tools[id]:NULL;
+}
+const ArmNamedTool *AppTool_Draft(void) {return AppTool_Entry(ui_edit_id);}
+AppToolEdit AppTool_Edit(unsigned id) {ui_edit_id=id;return TOOL_EDIT_OK;}
+int AppTool_IsDirty(void) {return ui_dirty;}
+AppToolEdit AppTool_Store(void) {ui_dirty=0;++tool_lib.tools[ui_edit_id].revision;return TOOL_EDIT_OK;}
+AppToolEdit AppTool_Remove(void) {return TOOL_EDIT_OK;}
+AppToolEdit AppTool_Discard(void) {ui_dirty=0;return TOOL_EDIT_OK;}
+AppToolEdit AppTool_Manual(const ArmToolProfile *p) {tool_lib.tools[ui_edit_id].profile=*p;ui_dirty=1;return TOOL_EDIT_OK;}
+ToolAxesMethod AppTool_Method(void) {return ui_method;}
+void AppTool_SetMethod(ToolAxesMethod m) {ui_method=m;}
+int AppTool_PosIndex(unsigned i) {return i<tool_mock.poses?(int)i:-1;}
+float AppTool_PointError(ToolCalibrationKind k,unsigned i) {(void)k;(void)i;return -1;}
+void AppTool_RecordAt(ToolCalibrationKind k,unsigned i) {(void)i;AppTool_StartSample(k);}
+void AppTool_CheckTcp(void) {AppTool_StartSample(TOOL_TCP);}
+static int ui_auto,ui_auto_starts,ui_unsaved,ui_tcp_complete;
+static ToolAutoPhase ui_phase, ui_next_phase;
+ToolAutoPhase AppTool_AutoPhase(void) {return ui_auto?ui_phase:TOOL_AUTO_IDLE;}
+int AppTool_AutoStart(void) {
+  ui_auto=1;++ui_auto_starts;ui_phase=ui_next_phase=TOOL_AUTO_APPROACH;
+  tool_mock.state=TOOL_AUTO_RUNNING;return 1;
+}
+void AppTool_AutoStop(void) {if(ui_auto){ui_auto=0;tool_mock.state=TOOL_AUTO_STOPPED;tool_mock.auto_result=TOOL_RUN_STOPPED;}}
+int AppTool_AutoActive(void) {return ui_auto;}
+int AppTool_Flush(void) {return !ui_unsaved;}
+int AppTool_Unsaved(void) {return ui_unsaved;}
+int AppTool_FlashFailed(void) {return 0;}
+int AppTool_TcpComplete(void) {return ui_tcp_complete;}
+
+/* Distinct positions make repeated rows or an incorrect worst-point index
+ * visible in the framebuffer. These values are only used for display. */
+static const ToolSample ui_samples[TOOL_TCP_MAX]={
+  {.slot=0,.q={.26f,1.78f,.50f,1.65f,.37f,.65f,1.30f},.torque={.02f,1.5f,.05f,4.2f,-.62f,.28f,-.73f}},
+  {.slot=1,.q={.27f,1.32f,.48f,1.30f,-.08f,-.48f,-.36f}},
+  {.slot=2,.q={.18f,1.64f,.41f,1.42f,.25f,.66f,.98f}},
+  {.slot=3,.q={.47f,1.87f,.64f,2.11f,.88f,-.65f,1.22f}}
+};
+static int ui_finish_sample;
+static unsigned ui_goal=4, ui_deleted;
+const ArmToolLibrary *AppTool_Library(void) { return &tool_lib; }
+AppToolEdit AppTool_Name(const char *name,int create) {
+  unsigned i=create?tool_lib.count++:ui_edit_id;
+  assert(i<TOOL_LIBRARY_SIZE);
+  snprintf(tool_lib.tools[i].name,TOOL_NAME_BYTES,"%s",name);
+  ui_edit_id=i;ui_dirty=1;return TOOL_EDIT_OK;
+}
+AppToolEdit AppTool_Use(unsigned i) { tool_lib.active=i;tool_lib.applied=*AppTool_Entry(i);return TOOL_EDIT_OK; }
+unsigned AppTool_TcpGoal(void) {return ui_goal;}
+int AppTool_SetTcpGoal(unsigned n) {ui_goal=n;return 1;}
+unsigned AppTool_Axis(unsigned i) {return i==0;}
+unsigned AppTool_NextAxis(void) {return tool_mock.poses?0:1;}
+const ToolSample *AppTool_Sample(ToolCalibrationKind k,unsigned i) {
+  (void)k;assert(i<tool_mock.poses);
+  return &ui_samples[i%TOOL_TCP_MAX];
+}
+int AppTool_DeleteSample(ToolCalibrationKind k,unsigned i) {(void)k;assert(i<tool_mock.poses);ui_deleted=i;--tool_mock.poses;tool_mock.preview=0;return 1;}
+
+const AppToolStatus *AppTool_Status(ToolCalibrationKind k) { (void)k;return &tool_mock; }
+const ArmToolProfile *AppTool_Active(void) { return &tool_active_mock; }
+void AppTool_SampleTick(ToolCalibrationKind k) {
+  if (k==TOOL_PAYLOAD && ui_auto) ui_phase=ui_next_phase;
+  if (ui_finish_sample) {
+    ui_finish_sample=0; ++tool_mock.poses; tool_mock.state=TOOL_RECORDED;
+  }
+}
+void AppTool_CancelSample(ToolCalibrationKind k) { (void)k;AppTool_AutoStop(); }
+void AppTool_StartSample(ToolCalibrationKind k) { (void)k;tool_mock.state=TOOL_CAPTURING; }
+void AppTool_Solve(ToolCalibrationKind k) { (void)k;tool_mock.state=TOOL_MORE; }
+void AppTool_Reset(ToolCalibrationKind k) { (void)k;tool_mock.state=TOOL_RESET_READY;tool_mock.preview=1; }
+void AppTool_Save(ToolCalibrationKind k) { (void)k;tool_mock.state=TOOL_SAVED; }
+
+static void tool_tap(unsigned x, unsigned y)
+{
+  ui_touch = (UiTouch){.touched=1,.x=ToolX(x),.y=ToolY(y)};
+  ToolPage_Frame(0);
+  ui_touch.touched=0;
+  if (tool_open) ToolPage_Frame(1);
+}
+
+static void visit_arm_from_tool(const char *dir)
+{
+  const unsigned before=actions, edit=ui_edit_id, first=tool_first;
+  const ToolPage page=tool_page;
+  const int started=ui_auto_starts;
+  const unsigned poses=tool_mock.poses, selected=tool_selected_row;
+  const uint8_t control=dm_motor_runtime.control_enabled;
+  uint8_t enabled[DM_MOTOR_COUNT],state[DM_MOTOR_COUNT];
+  dm_motor_runtime.control_enabled=0;
+  for(unsigned i=0;i<DM_MOTOR_COUNT;++i) {
+    enabled[i]=dm_motor_runtime.enabled[i];state[i]=dm_motors[i].state;
+    dm_motor_runtime.enabled[i]=dm_motors[i].state=0;
+  }
+  tool_tap(40,248);
+  assert(!tool_open && tool_return_arm && actions==before && !ui_auto);
+  AppLcdUi_EnterPage();
+#ifdef TEST_LCD_43
+  assert(small_ui.page==SP_ARM);
+  SmallUi_DrawFrame(1);
+  ui_touch=(UiTouch){.touched=1,.x=20,.y=16};
+#else
+  assert(ui_page==UI_PAGE_STATUS);
+  AppTasksStatusSnapshot stat={0};
+  AppLcdUi_DrawNav(1);AppLcdUi_DrawStatusPage(&stat);
+  ui_touch=(UiTouch){.touched=1,.x=490,.y=18};
+#endif
+  save(dir,"flow-arm-link");
+  assert(AppLcdUi_HandleTouch(0) && tool_open && !tool_return_arm);
+  ui_touch.touched=0;
+  ToolPage_Frame(1);
+  assert(ui_edit_id==edit && tool_page==page && tool_first==first);
+  assert(tool_mock.poses==poses && tool_selected_row==selected);
+  assert(actions==before && started==ui_auto_starts);
+  dm_motor_runtime.control_enabled=control;
+  for(unsigned i=0;i<DM_MOTOR_COUNT;++i) {
+    dm_motor_runtime.enabled[i]=enabled[i];dm_motors[i].state=state[i];
+  }
+}
+
+/* Use nonzero, asymmetric example values to catch axis/field swaps and
+ * distinguish the saved tool from an edited or previewed tool. */
+static void check_tool_flow(const char *dir)
+{
+  const ArmToolLibrary previous=tool_lib;
+  const unsigned old_id=ui_edit_id,old_goal=ui_goal;
+  const int old_dirty=ui_dirty;
+  const uint8_t old_mode=mock_status;
+  const unsigned before=actions;
+  const int starts=ui_auto_starts;
+  const char *name="Gripper 4310";
+  const ArmToolProfile gripper={.mass_kg=.640f,.com_m={.064f,-.0035f,-.0095f},
+    .tcp_m={.16136f,.00533f,-.01815f},.rpy_rad={.05f,-.02f,.7f}};
+  const unsigned cut=small_text_cut;
+  mock_status=ROBOT_STATUS_IDLE_HOLD;
+  ui_edit_id=0;ui_dirty=0;ui_unsaved=0;ui_auto=0;
+  ui_goal=4;tool_mock=(AppToolStatus){0};
+  tool_lib=(ArmToolLibrary){.count=2,.active=0,
+    .tools={{.name="Gripper 4310",.profile=gripper,.revision=3},
+            {.name="Long Tool 123",.profile={.mass_kg=.235f},.revision=1}}};
+  tool_lib.applied=tool_lib.tools[0];
+  ui_touch=(UiTouch){0};
+#ifdef TEST_LCD_43
+  const uint8_t old_language=small_ui.language;
+  small_ui.language=APP_UI_LANGUAGE_ZH;
+  small_ui.page=SP_SETTINGS;small_ui.view=4;
+  AppLcdUi_EnterPage();SmallUi_DrawFrame(1);
+#else
+  ui_page=UI_PAGE_INFO;ui_detail[ui_page]=0;
+  AppLcdUi_EnterPage();AppLcdUi_DrawNav(1);AppLcdUi_DrawInfoPage();
+#endif
+  save(dir,"flow-settings");
+  OpenLibrary(0);ToolPage_Frame(0);save(dir,"flow-library");
+#ifdef TEST_LCD_43
+  assert(small_ui.count==2 && small_ui.buttons[0].action==SA_BACK && small_ui.buttons[1].action==SA_STOP);
+  assert(!strcmp(ui_slots[SS_STATE].text,"空闲保持"));
+  arm_waiting_mock=1;ToolPage_Frame(0);assert(small_ui.health_drawn==SH_NO_ARM);
+  arm_waiting_mock=0;ToolPage_Frame(0);assert(small_ui.health_drawn==SH_OK);
+#else
+  assert(pixels[7][466]==UI_HEADER && pixels[ToolY(10)][ToolX(410)]==T_STOP);
+#endif
+  /* A row opens a draft, while a separate Use button switches saved tools. */
+  tool_tap(40,150);assert(ui_edit_id==1 && tool_page==TOOL_DETAIL && tool_lib.active==0);
+  tool_tap(300,148);
+  assert(tool_page==TOOL_METHOD && tool_kind==TOOL_ORIENTATION && !tool_wizard && ui_edit_id==1);
+  tool_tap(20,18);assert(tool_page==TOOL_DETAIL && tool_lib.active==0);
+  tool_tap(20,18);
+  mock_status=ROBOT_STATUS_GRAVITY_FREE;ToolPage_Frame(0);
+  tool_tap(386,150);assert(tool_lib.active==0);
+  mock_status=ROBOT_STATUS_IDLE_HOLD;ToolPage_Frame(0);
+  tool_tap(386,150);assert(tool_lib.active==1 && tool_page==TOOL_MANAGER);
+  tool_tap(386,121);assert(tool_lib.active==0 && ui_edit_id==1);
+  tool_tap(20,18);assert(!tool_open);
+  /* Entering via a shortcut always uses the displayed active tool, never
+   * the last edited one. It never starts a move or enables the arm. */
+  OpenToolShortcut(TOOL_PAYLOAD);ToolPage_Frame(0);
+  assert(ui_edit_id==0 && !strcmp(AppTool_Draft()->name,name));
+  assert(tool_page==TOOL_AUTO && !ui_auto && ui_auto_starts==starts);
+  save(dir,"flow-payload");
+  mock_status=ROBOT_STATUS_DISABLED;ToolPage_Frame(0);save(dir,"flow-disabled");
+  visit_arm_from_tool(dir);
+  mock_status=ROBOT_STATUS_IDLE_HOLD;ToolPage_Frame(0);
+  tool_tap(20,18);assert(!tool_open);
+  OpenLibrary(0);ToolPage_Frame(0);
+  tool_tap(35,121);assert(tool_page==TOOL_DETAIL);save(dir,"flow-detail");
+  tool_tap(382,147);assert(tool_page==TOOL_MANUAL);save(dir,"flow-manual");
+  tool_tap(256,53);assert(tool_field==4);
+  tool_tap(67,162);assert(tool_field==6);save(dir,"flow-manual-tcp");
+  tool_tap(350,112);assert(!strcmp(tool_number,"5")); /* replace the whole field */
+  tool_tap(440,174);assert(!strcmp(tool_number,"-5"));
+  tool_tap(405,52);assert(tool_field==7 && fabsf(tool_manual.tcp_m[2]+.005f)<1e-6f);
+  tool_tap(58,155);assert(tool_field==9);
+  save(dir,"flow-manual-rpy");
+  tool_tap(440,174);tool_tap(280,86);assert(!strcmp(tool_number,"-1"));
+  tool_tap(280,172);tool_tap(280,172);assert(!strcmp(tool_number,"-1."));
+  tool_tap(350,112);assert(!strcmp(tool_number,"-1.5"));
+  tool_tap(56,246);assert(tool_page==TOOL_DETAIL && !ui_dirty);
+  assert(!memcmp(&AppTool_Draft()->profile,&gripper,sizeof(gripper)));
+  tool_tap(408,146);tool_tap(300,211);tool_tap(450,244);
+  assert(tool_page==TOOL_MANUAL && tool_edit!=TOOL_EDIT_OK && !ui_dirty);
+  tool_tap(445,111);tool_tap(280,172);tool_tap(350,111); /* 6.5 g */
+  tool_tap(350,246);
+  assert(tool_page==TOOL_DETAIL && ui_dirty && fabsf(AppTool_Draft()->profile.mass_kg-.0065f)<1.e-6f);
+  assert(tool_lib.applied.profile.mass_kg==gripper.mass_kg);
+  tool_lib.tools[0]=tool_lib.applied;ui_dirty=0;
+  tool_tap(100,185);assert(tool_page==TOOL_KEYBOARD);save(dir,"flow-rename");
+  tool_tap(20,18);assert(tool_page==TOOL_DETAIL);
+  tool_tap(234,149);assert(tool_page==TOOL_ROWS && tool_kind==TOOL_TCP);
+  assert(ToolPage_RowsPerPage()>=TOOL_TCP_POINTS);
+  save(dir,"flow-tcp-empty");
+  tool_mock=(AppToolStatus){.state=TOOL_RECORDED,.poses=3};
+  ToolPage_Frame(0);save(dir,"flow-4points");
+  tool_tap(241,55);assert(tool_page==TOOL_COUNT);save(dir,"flow-count");
+  tool_tap(410,144);tool_tap(240,242);assert(ui_goal==6);
+  ToolPage_Frame(0);save(dir,"flow-tcp");
+  tool_tap(80,103);assert(tool_page==TOOL_POINT_DETAIL);save(dir,"flow-point");
+  tool_tap(20,18);
+  tool_tap(68,203);assert(tool_mock.state==TOOL_CAPTURING);
+  ui_finish_sample=1;ToolPage_Frame(0);
+  assert(tool_first==4 && tool_selected_row==4 && tool_mock.poses==4);
+  save(dir,"flow-tcp-next");
+  mock_status=ROBOT_STATUS_DISABLED;
+  ToolPage_Frame(0);visit_arm_from_tool(NULL);
+  mock_status=ROBOT_STATUS_IDLE_HOLD;
+  ToolPage_Frame(0);
+  /* An independent TCP check outside 5 mm blocks both result actions.
+   * Locating a bad sample must restore its original row and page. */
+  ui_goal=4;ui_tcp_complete=1;
+  tool_mock=(AppToolStatus){.state=TOOL_VERIFIED,.poses=4,.preview=1,.proposed=gripper,
+    .rms=.0018f,.verified=1,.validation_m=.0072f,
+    .quality={.valid=1,.mean=.0017f,.min=.001f,.max=.0023f,.worst=2}};
+  tool_page=TOOL_RESULT;tool_redraw=1;ToolPage_Frame(0);save(dir,"flow-check-failed");
+  tool_tap(380,244);tool_tap(170,244);
+  assert(tool_page==TOOL_RESULT && tool_mock.state==TOOL_VERIFIED && !ui_dirty);
+  tool_tap(260,200);assert(tool_page==TOOL_ROWS && tool_first==0 && tool_selected_row==2);
+  save(dir,"flow-worst");
+  ui_tcp_complete=0;
+  tool_tap(20,18);assert(tool_page==TOOL_DETAIL);
+  tool_mock=(AppToolStatus){0};
+  tool_tap(50,150);tool_tap(232,247);
+  assert(tool_kind==TOOL_PAYLOAD && tool_page==TOOL_ROWS && !ui_auto);
+  save(dir,"flow-manual-empty");
+  tool_tap(20,18);assert(tool_page==TOOL_AUTO);
+  /* A held finger cannot cross pages or fire a second action. */
+  ui_touch=(UiTouch){.touched=1,.x=ToolX(100),.y=ToolY(195)};
+  ToolPage_Frame(1);assert(!ui_auto && ui_auto_starts==starts);
+  ui_touch.touched=0;ToolPage_Frame(1);
+  tool_tap(20,18);tool_tap(20,18);tool_tap(20,18);assert(!tool_open);
+  OpenToolShortcut(TOOL_ORIENTATION);ToolPage_Frame(0);save(dir,"flow-method");
+  tool_tap(390,154);assert(tool_page==TOOL_ROWS);
+  save(dir,"flow-axes");
+  tool_tap(20,18);assert(tool_page==TOOL_METHOD);
+  tool_tap(20,18);assert(!tool_open);
+  /* A clean result can be kept as a draft or explicitly applied. */
+  OpenToolShortcut(TOOL_PAYLOAD);
+  tool_mock=(AppToolStatus){.state=TOOL_FIT_READY,.poses=10,.preview=1,.proposed=gripper,
+    .quality={.valid=1,.bare_rms=1.455f,.rms=.115f,.peak_joint_error=.41f,.peak_joint=1,.peak_pose=5},
+    .rms=.115f,.half_mass={.648f,.63f},.split_valid=1};
+  tool_page=TOOL_RESULT;ToolPage_Frame(0);
+  save(dir,"flow-result");
+  const uint16_t revision=tool_lib.applied.revision;
+  mock_status=ROBOT_STATUS_GRAVITY_FREE;ToolPage_Frame(0);
+  tool_tap(380,242);assert(tool_page==TOOL_RESULT && tool_lib.applied.revision==revision);
+  mock_status=ROBOT_STATUS_IDLE_HOLD;ToolPage_Frame(0);
+  tool_tap(380,242);
+  assert(tool_page==TOOL_DETAIL && tool_lib.active==0 && tool_lib.applied.revision==revision+1);
+  tool_tap(313,145);assert(tool_page==TOOL_METHOD);
+  tool_tap(240,248);assert(tool_page==TOOL_DETAIL && tool_open);
+  tool_tap(20,18);assert(!tool_open);
+  tool_mock=(AppToolStatus){0};
+  OpenNewTool();ToolPage_Frame(0);assert(tool_page==TOOL_KEYBOARD);
+  tool_tap(14,119);tool_tap(300,243);assert(tool_page==TOOL_DETAIL && ui_edit_id==2);
+  tool_tap(53,152);assert(tool_page==TOOL_AUTO && !ui_auto);
+  tool_tap(20,18);assert(tool_open && tool_page==TOOL_DETAIL && ui_edit_id==2);
+  tool_tap(20,18);assert(!tool_open && tool_lib.active==0);
+  tool_lib.count=2;ui_edit_id=0;ui_dirty=0;
+  /* With Flange active the selected calibration resumes after choosing a
+   * profile, without activating the selection or starting motion. */
+  AppTool_Use(TOOL_FLANGE_ID);
+  OpenToolShortcut(TOOL_TCP);ToolPage_Frame(0);
+  assert(tool_page==TOOL_MANAGER && tool_intent==TOOL_TCP);save(dir,"flow-choose");
+  tool_tap(64,86);assert(tool_kind==TOOL_TCP && tool_page==TOOL_ROWS && ui_edit_id==0);
+  assert(tool_lib.active==TOOL_FLANGE_ID);
+  tool_tap(20,18);tool_tap(20,18);tool_tap(20,18);
+  for(unsigned i=2;i<TOOL_LIBRARY_SIZE;++i) {
+    snprintf(tool_lib.tools[i].name,TOOL_NAME_BYTES,"Fixture %u",i+1);
+    tool_lib.tools[i].revision=1;
+  }
+  tool_lib.count=TOOL_LIBRARY_SIZE;
+  OpenLibrary(0);ToolPage_Frame(0);tool_tap(446,53);assert(tool_catalog_first==4);
+  tool_tap(28,114);assert(tool_page==TOOL_DETAIL);
+  tool_tap(400,183);assert(tool_page==TOOL_DELETE);save(dir,"flow-delete");
+  tool_tap(91,240);tool_tap(20,18);assert(tool_page==TOOL_MANAGER && tool_catalog_first==4);
+  tool_tap(442,53);assert(tool_catalog_first==8);save(dir,"flow-library-full");
+  tool_tap(120,247);assert(tool_page==TOOL_MANAGER);
+  tool_tap(20,18);
+  OpenLibrary(1);ToolPage_Frame(0);save(dir,"flow-view");
+  tool_tap(63,114);assert(!tool_open && tool_view_id==0 && tool_lib.active==TOOL_FLANGE_ID);
+  tool_view_id=-1;
+  OpenNewTool();ToolPage_Frame(0);
+  assert(tool_page==TOOL_MANAGER && tool_edit==TOOL_EDIT_FULL);
+  tool_tap(20,18);assert(!tool_open);
+  assert(before==actions && ui_auto_starts==starts);
+  assert(small_text_cut==cut);
+  tool_lib=previous;ui_edit_id=old_id;ui_dirty=old_dirty;mock_status=old_mode;
+  ui_goal=old_goal;tool_mock=(AppToolStatus){0};
+#ifdef TEST_LCD_43
+  small_ui.language=old_language;
+#endif
+}
+
+static void check_tool_library(const char *dir)
+{
+  const unsigned prev_actions=actions;
+  assert(tool_open && tool_page==TOOL_MANAGER);
+  tool_tap(170,246); /* Add */
+  assert(tool_page==TOOL_KEYBOARD);
+  tool_tap(21,120);tool_tap(21,90); /* Q1 */
+  save(dir,"tool-keyboard");
+  tool_tap(320,248);
+  assert(tool_page==TOOL_DETAIL && ui_edit_id==1 && tool_lib.active==0 && !strcmp(AppTool_Draft()->name,"Q1"));
+  ui_unsaved=1;ToolPage_Frame(0);save(dir,"tool-detail-dirty");
+  tool_tap(240,250); /* Save and use */
+  assert(!ui_dirty && tool_lib.active==1 && tool_lib.applied.revision==1);
+  save(dir,"tool-detail-unsaved");
+  ui_unsaved=0;
+  tool_tap(240,250); /* In use: nothing to do */
+  assert(tool_lib.active==1);
+  tool_lib.active=0;tool_lib.applied=tool_lib.tools[0];
+  tool_tap(20,18);
+  tool_tap(120,116); /* Edit Tool 1 again. */
+  assert(ui_edit_id==0);
+  tool_tap(20,18);
+  assert(tool_lib.active==0);
+  save(dir,"tool-library");
+  tool_tap(20,18);
+  assert(!tool_open && actions==prev_actions);
+
+  OpenLibrary(1);
+  tool_tap(368,150);
+  assert(!tool_open && tool_view_id==1 && tool_lib.active==0);
+  OpenLibrary(1);tool_tap(360,248);
+  assert(tool_view_id==-1 && !tool_open && tool_lib.active==0);
+}
+
+static void check_tool_rows(const char *dir)
+{
+  const unsigned per=ToolPage_RowsPerPage();
+  tool_mock=(AppToolStatus){.poses=per+2,.state=TOOL_RECORDED,.preview=1};
+  OpenTool(TOOL_PAYLOAD);
+  assert(tool_page==TOOL_AUTO);
+  ui_touch.touched=0;ToolPage_Frame(0);
+  tool_tap(254,246); /* Samples */
+  assert(tool_page==TOOL_ROWS);
+  tool_tap(436,52); /* page two */
+  assert(tool_first==per);
+  save(dir,"tool-point-rows");
+  tool_tap(450,98); /* delete the first visible row */
+  assert(ui_deleted==per && tool_mock.poses==per+1 && !tool_mock.preview);
+  tool_tap(450,98);
+  assert(tool_first==0 && tool_mock.poses==per);
+  tool_tap(20,18);
+  tool_mock=(AppToolStatus){0};
+  OpenTool(TOOL_TCP);
+  assert(tool_page==TOOL_ROWS); /* four points, straight away */
+  tool_tap(246,52);             /* Count: the advanced choice */
+  assert(tool_page==TOOL_COUNT);
+  tool_tap(400,145);tool_tap(310,245);
+  assert(ui_goal==6 && tool_page==TOOL_ROWS);
+  tool_tap(20,18);
+  tool_open=0;ui_goal=4;
+}
+
+/* The phase changes inside the LCD tick, even between two frames that
+ * report the same number of collected poses. */
+static void payload_stage(ToolAutoPhase next,const char *dir,const char *name)
+{
+  const unsigned before=drawing;
+  ui_next_phase=next;
+  ToolPage_Frame(0);
+  assert(drawing>before && AppTool_AutoPhase()==next);
+  save(dir,name);
+}
+
+/* Payload: one button; STOP ends it; the result opens by itself. */
+static void check_payload_page(const char *dir)
+{
+  assert(tool_open && tool_kind==TOOL_PAYLOAD && tool_page==TOOL_AUTO);
+#ifdef TEST_LCD_43
+  const uint8_t saved_language=small_ui.language;
+  small_ui.language=APP_UI_LANGUAGE_ZH;
+#endif
+  const uint8_t saved_mode=mock_status;
+  const AppLocalControlStatus saved_local=mock_local_control;
+  const unsigned bottom=246U;
+  unsigned before=actions;
+  mock_local_control=(AppLocalControlStatus){0};
+  tool_mock=(AppToolStatus){0};
+  ui_auto_starts=0;
+  mock_status=ROBOT_STATUS_GRAVITY_FREE;
+  ui_touch.touched=0;ToolPage_Frame(0);
+  tool_tap(100,200);assert(!ui_auto_starts); /* not from hand-guiding */
+  mock_status=ROBOT_STATUS_IDLE_HOLD;
+  ToolPage_Frame(0);save(dir,"settings-payload");
+  tool_tap(100,200);assert(ui_auto_starts==1 && ui_auto);
+  mock_status=ROBOT_STATUS_NRT_JOINT;
+  ToolPage_Frame(0);save(dir,"settings-payload-approach");
+  tool_mock.auto_pose=3;
+  payload_stage(TOOL_AUTO_BELOW,dir,"settings-payload-below");
+  payload_stage(TOOL_AUTO_INCREASING,dir,"settings-payload-increasing");
+  payload_stage(TOOL_AUTO_SAMPLE_UP,dir,"settings-payload-running");
+  payload_stage(TOOL_AUTO_ABOVE,dir,"settings-payload-above");
+  payload_stage(TOOL_AUTO_DECREASING,dir,"settings-payload-decreasing");
+  payload_stage(TOOL_AUTO_SAMPLE_DOWN,dir,"settings-payload-down");
+  tool_mock.auto_pose=TOOL_AUTO_POSES;
+  payload_stage(TOOL_AUTO_RETURN,dir,"settings-payload-return");
+  payload_stage(TOOL_AUTO_HOLD,dir,"settings-payload-hold");
+  payload_stage(TOOL_AUTO_HOME,dir,"settings-payload-zero");
+  /* Hold here and Hand-guide are off while it runs; Stop ends it. */
+  const unsigned motion_y=248U;
+  tool_tap(10,motion_y);tool_tap(164,motion_y);assert(actions==before && ui_auto);
+  tool_tap(100,200);assert(!ui_auto && tool_mock.state==TOOL_AUTO_STOPPED && actions==before);
+  mock_status=ROBOT_STATUS_IDLE_HOLD;
+  ToolPage_Frame(0);save(dir,"settings-payload-stopped");
+  tool_mock.auto_result=TOOL_RUN_PAIR;tool_mock.auto_detail=4;tool_redraw=1;
+  ToolPage_Frame(0);save(dir,"settings-payload-pair-error");
+  /* The top-bar STOP ends it too, and stops the arm. */
+  tool_tap(100,200);assert(ui_auto);
+  tool_tap(430,18);assert(!ui_auto && actions==before+1 && last_action==APP_LOCAL_STOP);
+  ++before;
+  /* A failed result opens diagnostics but cannot be copied to the draft. */
+  tool_tap(100,200);assert(ui_auto);
+  ui_auto=0;tool_mock=(AppToolStatus){.state=TOOL_RESIDUAL,.poses=TOOL_AUTO_POSES,
+    .quality={.valid=1,.issues=TOOL_CHECK_JOINT_RMS|TOOL_CHECK_MASS_SHIFT,
+              .rms_joint=6,.joint_rms=.376f,.joint_limit=.15f,
+              .omitted_joint=3,.mass_shift_kg=.933f,.mass_limit_kg=.285f}};
+  ToolPage_Frame(0);assert(tool_page==TOOL_RESULT);
+  save(dir,"settings-payload-rejected");
+  tool_tap(300,bottom);assert(tool_page==TOOL_RESULT && tool_mock.state==TOOL_RESIDUAL);
+  tool_tap(50,bottom);assert(tool_page==TOOL_ROWS);
+  tool_tap(20,18);assert(tool_page==TOOL_AUTO);
+  tool_tap(405,bottom);assert(tool_page==TOOL_RESULT);
+  tool_tap(20,18);assert(tool_page==TOOL_AUTO);
+  /* A finished run opens its result. */
+  tool_tap(100,200);assert(ui_auto);
+  ui_auto=0;tool_mock=(AppToolStatus){.state=TOOL_FIT_READY,.preview=1,.poses=TOOL_AUTO_POSES,
+    .proposed={.mass_kg=.62f,.com_m={.015f,-.02f,.07f}},.quality={.valid=1,.rms=.03f,.bare_rms=.6f}};
+  ToolPage_Frame(0);assert(tool_page==TOOL_RESULT);
+  save(dir,"settings-payload-result");
+  tool_tap(160,bottom);assert(tool_mock.state==TOOL_SAVED && tool_page==TOOL_DETAIL);
+  assert(tool_lib.active==0);
+  while(tool_open) tool_tap(20,18);
+#ifndef TEST_LCD_43
+  /* Top tabs stay live on the 5in display. A tab hit also cancels the
+   * active sequence before leaving, without invoking any mode button. */
+  OpenToolShortcut(TOOL_PAYLOAD);ToolPage_Frame(0);
+  tool_tap(100,200);assert(ui_auto);
+  ui_touch=(UiTouch){.touched=1,.x=295,.y=18};
+  ToolPage_Frame(0);ui_touch.touched=0;
+  assert(!ui_auto && !tool_open && ui_page==UI_PAGE_GRAVITY);
+  ui_page=UI_PAGE_INFO;ui_detail[ui_page]=0;
+#endif
+  assert(actions==before);
+#ifdef TEST_LCD_43
+  small_ui.language=saved_language;
+#endif
+  mock_local_control=saved_local;
+  mock_status=saved_mode;
+}
+
+static void check_tool_page(ToolCalibrationKind k, const char *dir)
+{
+  if (k==TOOL_PAYLOAD) { check_payload_page(dir); return; }
+  assert(tool_open && tool_kind==k);
+  if(tool_page==TOOL_METHOD) tool_tap(350,156);
+  assert(tool_page==TOOL_ROWS);
+  const uint8_t saved_mode = mock_status;
+  const AppLocalControlStatus saved_local = mock_local_control;
+  const unsigned motion_y = 248U;
+  const unsigned action_y = 248U;
+  unsigned before = actions;
+  mock_local_control=(AppLocalControlStatus){0};
+  tool_mock=(AppToolStatus){0};
+  mock_status=ROBOT_STATUS_DISABLED;
+  ui_touch.touched=0;
+  ToolPage_Frame(0);
+  visit_arm_from_tool(NULL);                /* opening/tapping never enables */
+  assert(actions==before);
+  mock_status=ROBOT_STATUS_JOINT_IMPEDANCE;
+  tool_tap(10,motion_y);
+  assert(actions==before);
+  tool_tap(164,motion_y);
+  assert(actions==before+1 && last_action==APP_LOCAL_STOP);
+  ++before;
+  mock_status=ROBOT_STATUS_IDLE_HOLD;
+  ToolPage_Frame(0);
+  save(dir, k==TOOL_TCP ? "settings-tcp" : "settings-axes");
+  tool_tap(10,motion_y);
+  assert(actions==before+1 && last_action==APP_LOCAL_TOOL_FREE);
+  ++before;
+  const unsigned rx=375, ry=108;
+  mock_local_control.pending_actions=1U<<APP_LOCAL_TOOL_FREE;
+  tool_tap(rx,ry);assert(tool_mock.state==TOOL_IDLE);
+  mock_local_control.pending_actions=0;
+  /* From hand-guiding a row records with one tap (the logic holds first). */
+  mock_status=ROBOT_STATUS_GRAVITY_FREE;
+  ToolPage_Frame(0);save(dir, k==TOOL_TCP ? "settings-tcp-guiding" : "settings-axes-guiding");
+  tool_tap(rx,ry);assert(tool_mock.state==TOOL_CAPTURING);
+  tool_mock.state=TOOL_IDLE;
+  tool_tap(164,motion_y);assert(actions==before+1 && last_action==APP_LOCAL_STOP);
+  ++before;
+  mock_status=ROBOT_STATUS_RECOVERY;
+  tool_tap(rx,ry);assert(tool_mock.state==TOOL_IDLE);
+  mock_status=ROBOT_STATUS_IDLE_HOLD;
+  tool_tap(rx,ry);assert(tool_mock.state==TOOL_CAPTURING);
+  tool_tap(10,motion_y);assert(actions==before);
+  tool_mock.state=TOOL_RECORDED;
+  /* TCP solves once every point is in. */
+  if(k==TOOL_ORIENTATION) tool_mock.poses=2;
+  ui_tcp_complete=k!=TOOL_TCP;
+  tool_tap(360,action_y);assert(tool_mock.state==(k==TOOL_TCP?TOOL_RECORDED:TOOL_MORE));
+  ui_tcp_complete=1;
+  tool_tap(360,action_y);assert(tool_mock.state==TOOL_MORE);
+  ui_tcp_complete=0;
+  tool_tap(10,tool_page==TOOL_RESULT?193:motion_y);
+  mock_status=ROBOT_STATUS_GRAVITY_FREE;
+  tool_tap(20,18);
+  assert(actions==before+2 && last_action==APP_LOCAL_STOP);
+  while(tool_open) tool_tap(20,18);
+  mock_local_control=saved_local;
+  mock_status=saved_mode;
+}
+
 #ifndef TEST_LCD_43
 static void touch(uint8_t down,uint16_t x,uint16_t y) {
   const uint8_t was=ui_touch.touched;
@@ -372,9 +925,27 @@ static void test_impedance_confirmation(const char *dir) {
   mock_entry_permille=1000;mock_local_control=(AppLocalControlStatus){0};
 }
 static void test_info(const char *dir) {
-  unsigned actions_before=actions;
   tap_action(UI_ACT_TAB_INFO);assert(ui_page==UI_PAGE_INFO && ui_detail[ui_page]==0);
   AppLcdUi_DrawInfoPage();save(dir,"lcd-info-about");
+  tap_action(UI_ACT_TOOL_PROFILE);
+  assert(tool_open && tool_page==TOOL_DETAIL && ui_edit_id==tool_lib.active);
+  tool_tap(15,15);assert(!tool_open);
+  AppLcdUi_EnterPage();
+  tap_action(UI_ACT_TOOL_NEW);
+  assert(tool_open && tool_page==TOOL_KEYBOARD);
+  tool_tap(15,15);assert(!tool_open);
+  AppLcdUi_EnterPage();
+  tap_action(UI_ACT_TOOL_LIBRARY);check_tool_library(dir);
+  AppLcdUi_EnterPage();
+  check_tool_rows(dir);
+  AppLcdUi_EnterPage();
+  tap_action(UI_ACT_TOOL_ORIENTATION);check_tool_page(TOOL_ORIENTATION,dir);
+  AppLcdUi_EnterPage();
+  tap_action(UI_ACT_TOOL_PAYLOAD);check_tool_page(TOOL_PAYLOAD,dir);
+  AppLcdUi_EnterPage();
+  tap_action(UI_ACT_TOOL_TCP);check_tool_page(TOOL_TCP,dir);
+  check_tool_flow(dir);
+  AppLcdUi_EnterPage();
   assert(strstr(ui_slots[UI_SLOT_DETAIL0+1].text,APP_FIRMWARE_VERSION));
   assert(strstr(ui_slots[UI_SLOT_DETAIL0+4].text,"dong1505lin@gmail.com"));
   tap_action(UI_ACT_TAB_INFO);assert(ui_detail[ui_page]==1);
@@ -397,6 +968,7 @@ static void test_info(const char *dir) {
   assert(strstr(ui_slots[UI_SLOT_DETAIL0+10].text,"POS/CUR"));
   eth_udp_command.target_kp[0]=99.5f;AppLcdUi_DrawInfoPage();
   assert(strstr(ui_slots[UI_SLOT_DETAIL0+3].text,"99.50"));
+  const unsigned actions_before=actions;
   touch(1,200,140);touch(0,200,140);assert(actions==actions_before);
   tap_action(UI_ACT_TAB_INFO);assert(ui_detail[ui_page]==0);
   tap_action(UI_ACT_TAB_STATUS);assert(ui_page==UI_PAGE_STATUS);
@@ -811,7 +1383,7 @@ static void test_diag_info(const char *dir) {
   assert(find(SA_LANGUAGE,APP_UI_LANGUAGE_EN) && find(SA_LANGUAGE,APP_UI_LANGUAGE_ZH));
   view(1);
   assert(screen_has(APP_FIRMWARE_VERSION) && screen_has("dong1505lin@gmail.com"));
-  assert(screen_has("the language is saved in flash"));
+  assert(screen_has("Language and tool calibration are saved in flash"));
   shot(dir,"lcd43-info");
   view(2);for(unsigned i=0;i<8;i++){dm_motors[i].id=i+1;dm_motors[i].master_id=i+17;}frame();
   assert(screen_has("DM8009P-1  ") && screen_has("08/18"));
@@ -823,6 +1395,24 @@ static void test_diag_info(const char *dir) {
   eth_udp_command.motor_mode[1]=DM_ETH_MODE_POS_VEL;frame();
   assert(screen_has("123.45") && screen_has("POS/VEL") && screen_has("POS/CUR"));
   shot(dir,"lcd43-info-pd");
+  view(4);tap(SA_TOOL_PROFILE,0);
+  assert(tool_open && tool_page==TOOL_DETAIL && ui_edit_id==tool_lib.active);
+  tool_tap(20,18);assert(!tool_open);
+  AppLcdUi_EnterPage();frame();
+  tap(SA_TOOL_NEW,0);assert(tool_open && tool_page==TOOL_KEYBOARD);
+  tool_tap(20,18);assert(!tool_open);
+  AppLcdUi_EnterPage();frame();
+  tap(SA_LIBRARY,0);check_tool_library(dir);
+  AppLcdUi_EnterPage();frame();
+  check_tool_rows(dir);
+  AppLcdUi_EnterPage();frame();
+  tap(SA_TOOL,TOOL_ORIENTATION);check_tool_page(TOOL_ORIENTATION,dir);
+  AppLcdUi_EnterPage();frame();
+  tap(SA_TOOL,TOOL_PAYLOAD);check_tool_page(TOOL_PAYLOAD,dir);
+  AppLcdUi_EnterPage();frame();
+  tap(SA_TOOL,TOOL_TCP);check_tool_page(TOOL_TCP,dir);
+  check_tool_flow(dir);
+  AppLcdUi_EnterPage();frame();view(3);
   const unsigned count=actions;tap_xy(200,160);assert(actions==count);
   tap(SA_BACK,0);
 }

@@ -34,6 +34,26 @@ static uint32_t enable_feedback_before;
 static uint32_t probe_feedback_before[DM_MOTOR_COUNT];
 static uint32_t probe_tick;          /* last feedback request of the probe */
 
+/* A tool save publishes a new dynamics/kinematics profile only while every
+ * drive is disabled. Exclude a concurrent enable until publication completes. */
+static uint8_t tool_change;
+uint8_t AppEnable_BeginToolChange(void)
+{
+  platform_enter_critical();
+  uint8_t idle = !tool_change && !enable_in_progress && !dm_motor_runtime.control_enabled;
+  for (unsigned i = 0; i < DM_MOTOR_COUNT; ++i) idle &= !dm_motor_runtime.enabled[i];
+  if (idle) tool_change = 1;
+  platform_exit_critical();
+  return idle;
+}
+
+void AppEnable_EndToolChange(void)
+{
+  platform_enter_critical();
+  tool_change = 0;
+  platform_exit_critical();
+}
+
 uint8_t AppEnable_InProgress(void) { return enable_in_progress; }
 
 void AppEnable_CancelAndHold(void)
@@ -122,6 +142,10 @@ uint8_t AppEnable_Start(uint32_t mask)
     if ((mask & (1UL << i)) && dm_motor_runtime.enabled[i] == 0U) staged |= 1UL << i;
   if (staged == 0U || enable_in_progress != 0U) return 0U;
   platform_enter_critical();
+  if (tool_change) {
+    platform_exit_critical();
+    return 0;
+  }
   enable_in_progress = 1U;
   enable_phase = PROBE;
   enable_mask = staged;

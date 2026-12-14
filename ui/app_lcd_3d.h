@@ -4,6 +4,10 @@
 #define APP_LCD_3D_H
 
 #include <stdint.h>
+#include "tool_calibration.h"
+
+/* Preview only; independent of the active controller tool. */
+void AppLcd3d_SetTool(const ArmToolProfile *profile);
 
 #ifndef APP_LCD_PARTIAL_REFRESH
 #define APP_LCD_PARTIAL_REFRESH 1

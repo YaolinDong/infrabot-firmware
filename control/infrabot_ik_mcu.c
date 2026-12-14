@@ -177,7 +177,41 @@ static Pose origin_pose(JointSpec spec)
   return out;
 }
 
-static void forward_internal(const float q[ARM_IK_AXES], Pose *out)
+/* Cached in Link_7 coordinates for the real-time FK and IK paths. */
+static Pose active_tip;
+static int tool_frame_active;
+
+void ArmIk_FlangePointInLink7(const float point[3], float out[3])
+{
+  const Vec3 local = {point[0], point[1], point[2]};
+  const Vec3 tip = add3(k_flange.position, multiply_vec3(k_flange.rotation, local));
+  out[0] = tip.x; out[1] = tip.y; out[2] = tip.z;
+}
+
+static Pose tool_transform(const float offset[3], const float angles[3])
+{
+  const Pose relative = {{offset[0],offset[1],offset[2]},rpy((Vec3){angles[0],angles[1],angles[2]})};
+  return relative;
+}
+
+void ArmIk_SetToolFrame(const float offset[3], const float angles[3])
+{
+  active_tip = compose_pose(k_flange, tool_transform(offset, angles));
+  tool_frame_active = offset[0] || offset[1] || offset[2] || angles[0] || angles[1] || angles[2];
+}
+
+void ArmIk_SetTcpOffset(const float offset[3])
+{
+  const float zero[3] = {0};
+  ArmIk_SetToolFrame(offset, zero);
+}
+
+static Pose endpoint(void)
+{
+  return tool_frame_active ? active_tip : k_flange;
+}
+
+static void forward_to(const float q[ARM_IK_AXES], Pose tip, Pose *out)
 {
   Pose current = {{0.0f, 0.0f, 0.0f}, identity3()};
   for (uint8_t i = 0U; i < ARM_IK_AXES; ++i) {
@@ -185,10 +219,15 @@ static void forward_internal(const float q[ARM_IK_AXES], Pose *out)
     const Pose rotation = {{0.0f, 0.0f, 0.0f}, axis_angle(k_joint_specs[i].axis, q[i])};
     current = compose_pose(frame, rotation);
   }
-  *out = compose_pose(current, k_flange);
+  *out = compose_pose(current, tip);
 }
 
-static void jacobian_internal(const float q[ARM_IK_AXES], Jacobian *out,Pose *pose)
+static void forward_internal(const float q[7], Pose *out)
+{
+  forward_to(q, endpoint(), out);
+}
+
+static void jacobian_internal(const float q[ARM_IK_AXES], Jacobian *out,Pose *pose, Pose tool)
 {
   Pose current = {{0.0f, 0.0f, 0.0f}, identity3()};
   Vec3 joint_position[ARM_IK_AXES];
@@ -200,8 +239,8 @@ static void jacobian_internal(const float q[ARM_IK_AXES], Jacobian *out,Pose *po
     const Pose rotation = {{0.0f, 0.0f, 0.0f}, axis_angle(k_joint_specs[i].axis, q[i])};
     current = compose_pose(frame, rotation);
   }
-  if(pose)*pose=compose_pose(current,k_flange);
-  const Vec3 tcp = add3(current.position, multiply_vec3(current.rotation, k_flange.position));
+  if(pose)*pose=compose_pose(current,tool);
+  const Vec3 tcp = add3(current.position, multiply_vec3(current.rotation, tool.position));
   for (uint8_t i = 0U; i < ARM_IK_AXES; ++i) {
     const Vec3 linear = cross3(world_axis[i], sub3(tcp, joint_position[i]));
     out->linear[0][i] = linear.x;
@@ -536,7 +575,7 @@ static ArmIkResult iterate(const ArmIkPose *target, const float start[ARM_IK_AXE
     if (weighted_error <= options->tolerance) { result.success = 1U; result.status = ARM_IK_CONVERGED; break; }
 
     Jacobian jacobian;
-    jacobian_internal(result.q, &jacobian, NULL);
+    jacobian_internal(result.q, &jacobian, NULL, endpoint());
     float h[ARM_IK_AXES][ARM_IK_AXES] = {{0.0f}}, gradient[ARM_IK_AXES] = {0.0f};
     float lower[ARM_IK_AXES], upper[ARM_IK_AXES];
     float posture_error[ARM_IK_AXES], null_vector[ARM_IK_AXES], projected_posture[ARM_IK_AXES];
@@ -679,16 +718,39 @@ void ArmIk_LinkFrames(const float q[ARM_IK_AXES], float rotation[ARM_IK_FRAMES][
   store_frame(&current, rotation[ARM_IK_FRAMES-1U], position[ARM_IK_FRAMES-1U]);
 }
 
-void ArmIk_ForwardJacobian(const float q[ARM_IK_AXES],ArmIkPose *pose,float linear[3][ARM_IK_AXES],float angular[3][ARM_IK_AXES]){
-  Pose p;Jacobian j;jacobian_internal(q,&j,&p);
+static void forward_jacobian(const float q[7],ArmIkPose *pose,float linear[3][7],float angular[3][7],Pose tool){
+  Pose p;Jacobian j;jacobian_internal(q,&j,&p,tool);
   pose->position[0]=p.position.x;pose->position[1]=p.position.y;pose->position[2]=p.position.z;
   memcpy(pose->rotation,p.rotation.m,sizeof(pose->rotation));memcpy(linear,j.linear,sizeof(j.linear));memcpy(angular,j.angular,sizeof(j.angular));
 }
+void ArmIk_ToolPose(const float q[7], const float offset[3], const float angles[3],
+                    ArmIkPose *pose, const float com[3], float com_base[3])
+{
+  Pose flange;
+  forward_to(q, k_flange, &flange);
+  const Pose tool = compose_pose(flange, tool_transform(offset, angles));
+  store_frame(&tool, pose->rotation, pose->position);
+  if (com && com_base) {
+    const Vec3 c = add3(flange.position, multiply_vec3(flange.rotation,(Vec3){com[0],com[1],com[2]}));
+    com_base[0]=c.x; com_base[1]=c.y; com_base[2]=c.z;
+  }
+}
+
+void ArmIk_ForwardJacobian(const float q[7], ArmIkPose *pose, float linear[3][7], float angular[3][7])
+{
+  forward_jacobian(q, pose, linear, angular, endpoint());
+}
+
+void ArmIk_FlangeJacobian(const float q[7], ArmIkPose *pose, float linear[3][7], float angular[3][7])
+{
+  forward_jacobian(q, pose, linear, angular, k_flange);
+}
+
 void ArmIk_Jacobian(const float q[ARM_IK_AXES], float linear[3][ARM_IK_AXES], float angular[3][ARM_IK_AXES])
 {
   if (q == NULL || linear == NULL || angular == NULL) return;
   Jacobian result;
-  jacobian_internal(q, &result, NULL);
+  jacobian_internal(q, &result, NULL, endpoint());
   memcpy(linear, result.linear, sizeof(result.linear));
   memcpy(angular, result.angular, sizeof(result.angular));
 }

@@ -12,6 +12,7 @@
 #include "app_lcd_boot.h"
 #include "app_rtos.h"
 #include "app_persist.h"
+#include "app_tool.h"
 #include "app_state.h"
 #include "app_tasks.h"
 #include "dm_motor.h"
@@ -511,6 +512,7 @@ void AppStartup_Run(void)
          "DWT jitter timer, UART TX ring\r\n",
          (unsigned)DM_CONTROL_HZ, (unsigned)DM_MOTOR_COMMAND_HZ);
   AppStartup_InitMotorTable();
+  AppTool_Load();
   AppFdcan_StartForDmMotor(DM_CAN_USE_FD);
 #if DM_LCD_ENABLE
   (void)AppLcd_Init(AppLcdBoot_Draw);

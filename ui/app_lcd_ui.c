@@ -12,6 +12,7 @@
 #include "app_lcd_mesh.h"
 #include "app_lcd_schedule.h"
 #include "app_persist.h"
+#include "app_tool.h"
 #include "app_safety.h"
 #include "app_gravity.h"
 #include "app_impedance.h"
@@ -91,7 +92,7 @@
 #define UI_3D_H            (APP_LCD_HEIGHT - UI_PAGE_Y)
 #define UI_3D_PANEL_X      592U
 #define UI_3D_BTN_W        96U
-#define UI_3D_BTN_H        44U
+#define UI_3D_BTN_H        32U
 #define UI_3D_TEXT_Y       174U
 #define UI_3D_TEXT_PITCH   22U
 #define UI_3D_TEXT_LINES   14U
@@ -180,7 +181,9 @@ typedef enum
   UI_ACT_VIEW_TOP,
   UI_ACT_TAB_GRAVITY, UI_ACT_GRAV_FREE, UI_ACT_GRAV_LOCK, UI_ACT_GRAV_STOP,
   UI_ACT_GRAV_JOINT_IMP, UI_ACT_GRAV_CART_IMP,
-  UI_ACT_ENABLE, UI_ACT_DISABLE, UI_ACT_STOP, UI_ACT_RESUME, UI_ACT_TAB_INFO, UI_ACT_TAB_IMPEDANCE, UI_ACT_TAB_ADMITTANCE, UI_ACT_ADM_JOINT,UI_ACT_ADM_CART,UI_ACT_ADM_BIAS
+  UI_ACT_ENABLE, UI_ACT_DISABLE, UI_ACT_STOP, UI_ACT_RESUME, UI_ACT_TAB_INFO, UI_ACT_TAB_IMPEDANCE, UI_ACT_TAB_ADMITTANCE, UI_ACT_ADM_JOINT,UI_ACT_ADM_CART,UI_ACT_ADM_BIAS,
+  UI_ACT_TOOL_PAYLOAD, UI_ACT_TOOL_TCP, UI_ACT_TOOL_ORIENTATION, UI_ACT_TOOL_PROFILE, UI_ACT_TOOL_NEW,
+  UI_ACT_TOOL_LIBRARY, UI_ACT_TOOL_VIEW
 } UiAction;
 
 typedef struct
@@ -209,6 +212,7 @@ static const UiButton ui_buttons_large[] = {
   {488U, 100U, 220U, 44U, "STOP/HOLD", UI_PAGE_GRAVITY, UI_ACT_GRAV_STOP, APP_LCD_RGB565(150U,20U,20U)},
 #define UI_3D_BTN(col, row) (uint16_t)(UI_3D_PANEL_X + (col) * (UI_3D_BTN_W + 8U)), \
                             (uint16_t)(UI_PAGE_Y + 8U + (row) * (UI_3D_BTN_H + 8U)), UI_3D_BTN_W, UI_3D_BTN_H
+  {UI_3D_PANEL_X,137,200,32,"Preview tool",UI_PAGE_3D,UI_ACT_TOOL_VIEW,UI_BUTTON},
   {UI_3D_BTN(0, 0), "HOME", UI_PAGE_3D, UI_ACT_VIEW_HOME, UI_BUTTON},
   {UI_3D_BTN(1, 0), "FRONT", UI_PAGE_3D, UI_ACT_VIEW_FRONT, UI_BUTTON},
   {UI_3D_BTN(0, 1), "SIDE", UI_PAGE_3D, UI_ACT_VIEW_SIDE, UI_BUTTON},
@@ -231,7 +235,13 @@ static const UiButton ui_buttons_large[] = {
   {UI_KEY_X, (uint16_t)(UI_KEY_Y + 5U * (UI_KEY_H + UI_KEY_GAP)),
    (uint16_t)(3U * UI_KEY_W + 2U * UI_KEY_GAP), UI_KEY_H, "SAVE & APPLY", UI_PAGE_NETWORK,
    UI_ACT_SAVE, UI_BUTTON_GO},
-  {464U,4U,68U,40U,"INFO",UI_PAGE_COUNT,UI_ACT_TAB_INFO,UI_TAB},
+  {464U,4U,68U,40U,"SETTINGS",UI_PAGE_COUNT,UI_ACT_TAB_INFO,UI_TAB},
+  {16,369,250,44,"Tool profile",UI_PAGE_INFO,UI_ACT_TOOL_PROFILE,UI_BUTTON},
+  {274,369,250,44,"Tool library",UI_PAGE_INFO,UI_ACT_TOOL_LIBRARY,UI_BUTTON},
+  {532,369,252,44,"+ New tool",UI_PAGE_INFO,UI_ACT_TOOL_NEW,UI_BUTTON},
+  {16,421,250,44,"Payload ID",UI_PAGE_INFO,UI_ACT_TOOL_PAYLOAD,UI_BUTTON},
+  {274,421,250,44,"TCP calibration",UI_PAGE_INFO,UI_ACT_TOOL_TCP,UI_BUTTON},
+  {532,421,252,44,"TCP axes",UI_PAGE_INFO,UI_ACT_TOOL_ORIENTATION,UI_BUTTON},
   {16,100,220,44,"JOINT IMP",UI_PAGE_IMPEDANCE,UI_ACT_GRAV_JOINT_IMP,UI_BUTTON},
   {252,100,220,44,"CART IMP",UI_PAGE_IMPEDANCE,UI_ACT_GRAV_CART_IMP,UI_BUTTON},
   {368,4,88,40,"IMPED",UI_PAGE_COUNT,UI_ACT_TAB_IMPEDANCE,UI_TAB},
@@ -265,6 +275,9 @@ typedef struct
 static UiSlot ui_slots[UI_SLOT_COUNT];
 static UiTouch ui_touch;
 static UiPage ui_page = UI_PAGE_STATUS;
+/* The Arm page can be visited from a disabled calibration form. Returning
+ * resumes that form without starting any motion. */
+static uint8_t tool_return_arm;
 /* View of the pages with several (INFO, IMPED, ADMIT): tap the active tab. */
 static uint8_t ui_detail[UI_PAGE_COUNT];
 static uint8_t ui_pressed = UI_NO_BUTTON;
@@ -494,9 +507,10 @@ static void AppLcdUi_DrawButton(uint8_t index, uint8_t pressed)
   const uint8_t font=(b->action==UI_ACT_TAB_INFO || b->action==UI_ACT_TAB_IMPEDANCE || b->action==UI_ACT_TAB_ADMITTANCE) ? 16U : 24U;
   char tab_label[20];
   const char *label=b->label;
+  if(b->action==UI_ACT_TAB_INFO && tool_return_arm) label="< TOOLS";
   if(b->action==UI_ACT_ADM_BIAS)label=AppAdmittance_BiasLearning()?"Bias learn: ON":"Bias learn: OFF";
-  if((ui_page==UI_PAGE_INFO || ui_page==UI_PAGE_IMPEDANCE || ui_page==UI_PAGE_ADMITTANCE) && active_tab) {
-    snprintf(tab_label,sizeof(tab_label),"%s %u/%u",b->label,(unsigned)ui_detail[ui_page]+1U,ui_page==UI_PAGE_INFO?3U:ui_page==UI_PAGE_IMPEDANCE?5U:ui_page==UI_PAGE_ADMITTANCE?7U:2U);
+  if((ui_page==UI_PAGE_IMPEDANCE || ui_page==UI_PAGE_ADMITTANCE) && active_tab) {
+    snprintf(tab_label,sizeof(tab_label),"%s %u/%u",b->label,(unsigned)ui_detail[ui_page]+1U,ui_page==UI_PAGE_IMPEDANCE?5U:7U);
     label=tab_label;
   }
   if(b->action==UI_ACT_GRAV_JOINT_IMP || b->action==UI_ACT_GRAV_CART_IMP) {
@@ -530,6 +544,8 @@ static void AppLcdUi_DrawButton(uint8_t index, uint8_t pressed)
 
 static uint8_t AppLcdUi_ButtonVisible(uint8_t index)
 {
+  if (ui_buttons[index].action >= UI_ACT_TOOL_PAYLOAD && ui_buttons[index].action <= UI_ACT_TOOL_LIBRARY)
+    return ui_page == UI_PAGE_INFO && ui_detail[ui_page] == 0;
   if(ui_buttons[index].action==UI_ACT_ADM_BIAS)return ui_page==UI_PAGE_ADMITTANCE && ui_detail[ui_page]==3;
   if(ui_buttons[index].page==UI_PAGE_COUNT) return 1U;
   return ui_buttons[index].page==ui_page;
@@ -917,6 +933,18 @@ static void AppLcdUi_3dAction(uint8_t action)
   }
 }
 
+/* A negative selection follows the control tool; an explicit selection only
+ * changes the visualization. Never call ToolProfile_Apply from this path. */
+static int tool_view_id=-1;
+static const ArmNamedTool *displayed_tool(void)
+{
+  const ArmToolLibrary *lib=AppTool_Library();
+  if (tool_view_id<0) return &lib->applied;
+  if ((unsigned)tool_view_id==TOOL_FLANGE_ID) return AppTool_Entry(TOOL_FLANGE_ID);
+  if ((unsigned)tool_view_id>=lib->count || !lib->tools[tool_view_id].name[0]) return &lib->applied;
+  return &lib->tools[tool_view_id];
+}
+
 static uint8_t AppLcdUi_Draw3dPage(void)
 {
   float q[ARM_IK_AXES];
@@ -925,6 +953,7 @@ static uint8_t AppLcdUi_Draw3dPage(void)
   const char *lines[UI_3D_TEXT_LINES];
 
   const uint32_t start = DWT->CYCCNT;
+  AppLcd3d_SetTool(&displayed_tool()->profile);
   const uint8_t rendered = AppLcd3d_Render(UI_3D_X, UI_3D_Y, UI_3D_W, UI_3D_H);
   if (rendered)
   {
@@ -941,7 +970,8 @@ static uint8_t AppLcdUi_Draw3dPage(void)
 
   for (uint8_t i = 0U; i < ARM_IK_AXES; ++i)
     q[i] = (dm_motors[i].position - dm_motor_runtime.zero_offset[i]) * DM_MOTOR_DIRECTION(i);
-  ArmIk_Forward(q, &pose);
+  const ArmNamedTool *tool=displayed_tool();
+  ArmIk_ToolPose(q,tool->profile.tcp_m,tool->profile.rpy_rad,&pose,NULL,NULL);
   AppLcdUi_Fixed(x, sizeof(x), pose.position[0] * 1000.0f, 1U);
   AppLcdUi_Fixed(y, sizeof(y), pose.position[1] * 1000.0f, 1U);
   AppLcdUi_Fixed(z, sizeof(z), pose.position[2] * 1000.0f, 1U);
@@ -952,7 +982,9 @@ static uint8_t AppLcdUi_Draw3dPage(void)
   snprintf(lz, sizeof(lz), "Z %9s", z);
   snprintf(line, sizeof(line), "render %5lu/%-5luus", (unsigned long)ui_3d_us,
            (unsigned long)ui_3d_max_us);
-  lines[0] = "TCP (measured) mm";
+  char tool_label[32];
+  snprintf(tool_label,sizeof(tool_label),"%s | TCP mm",tool->name);
+  lines[0]=tool_label;
   lines[1] = lx;
   lines[2] = ly;
   lines[3] = lz;
@@ -1099,7 +1131,89 @@ static void AppLcdUi_DrawGravityPage(void)
 #include "app_lcd_ui_info.inc"
 #include "app_lcd_ui_impedance.inc"
 #include "app_lcd_ui_admittance.inc"
+static uint8_t tool_open, tool_redraw, tool_guide_requested;
+static ToolCalibrationKind tool_kind;
+typedef enum { TOOL_ROWS, TOOL_RESULT, TOOL_COUNT, TOOL_MANAGER, TOOL_KEYBOARD, TOOL_VIEW_PICK, TOOL_DETAIL, TOOL_METHOD,
+               TOOL_DELETE, TOOL_MANUAL, TOOL_DISCARD, TOOL_POINT_DETAIL, TOOL_AUTO } ToolPage;
+static ToolPage tool_page;
+static unsigned tool_first, tool_catalog_first, tool_goal, tool_previous_count;
+/* The settings shortcuts can skip the library, the profile, or both.
+ * Back retraces the screens actually visited. */
+static uint8_t tool_wizard, tool_skip_library, tool_skip_profile;
+static ToolCalibrationKind tool_intent;
+static unsigned tool_selected_row;
+static ArmToolProfile tool_manual;
+static unsigned tool_field;
+static char tool_number[14];
+static enum { NUMBER_LOADED, NUMBER_SIGN, NUMBER_TYPED } tool_input;
+static AppToolEdit tool_edit;
+static uint8_t tool_creating, tool_lowercase;
+static char tool_name_input[TOOL_NAME_BYTES];
+static void OpenLibrary(int view_only)
+{
+  tool_open=tool_redraw=1;
+  tool_return_arm=0;
+  tool_guide_requested=0;
+  tool_catalog_first=0;
+  tool_skip_library=tool_skip_profile=0;
+  tool_intent=TOOL_KIND_COUNT;
+  tool_edit=TOOL_EDIT_OK;
+  tool_page=view_only ? TOOL_VIEW_PICK : TOOL_MANAGER;
+}
+
+/* Payload opens on the automatic routine, TCP straight on its four points;
+ * the orientation step follows a TCP fit (or opens alone from TCP axes). */
+static void OpenTool(ToolCalibrationKind kind)
+{
+  if (AppTool_Editing()==TOOL_FLANGE_ID) { OpenLibrary(0); return; }
+  tool_skip_profile=0;
+  tool_selected_row=UINT32_MAX;
+  tool_wizard=kind==TOOL_TCP;
+  tool_kind=kind;
+  tool_first=0;
+  tool_previous_count=AppTool_Status(kind)->poses;
+  tool_goal=AppTool_TcpGoal();
+  tool_page=kind==TOOL_PAYLOAD ? TOOL_AUTO : kind==TOOL_ORIENTATION ? TOOL_METHOD : TOOL_ROWS;
+  tool_guide_requested = 0;
+  tool_open = tool_redraw = 1;
+}
+static void ToolPage_KeyStart(unsigned op);
+static void OpenNewTool(void)
+{
+  OpenLibrary(0);
+  for(unsigned i=0;i<TOOL_LIBRARY_SIZE;++i) {
+    if(AppTool_Entry(i)) continue;
+    tool_skip_library=1;
+    ToolPage_KeyStart(1);
+    return;
+  }
+  tool_edit=TOOL_EDIT_FULL;
+}
+/* A settings shortcut refers to the tool named on that screen. Visiting
+ * or previewing another profile must not redirect the shortcut. */
+static void OpenActiveTool(void)
+{
+  OpenLibrary(0);
+  tool_edit=AppTool_Edit(AppTool_Library()->active);
+  if(tool_edit!=TOOL_EDIT_OK) return;
+  tool_skip_library=1;
+  tool_page=TOOL_DETAIL;
+}
+static void OpenToolShortcut(ToolCalibrationKind kind)
+{
+  if (AppTool_Library()->active==TOOL_FLANGE_ID) {
+    OpenLibrary(0);
+    tool_intent=kind;
+    return;
+  }
+  OpenActiveTool();
+  if(tool_page!=TOOL_DETAIL) return;
+  OpenTool(kind);
+  tool_skip_profile=1;
+}
+static uint8_t AppLcdUi_HandleTouch(uint8_t was_touched);
 #include "app_lcd_ui_small.inc"
+#include "app_lcd_ui_tool.inc"
 
 /* ---- Touch ------------------------------------------------------------- */
 
@@ -1186,6 +1300,10 @@ static uint8_t AppLcdUi_HandleTouch(uint8_t was_touched)
         ui_detail[page]=(uint8_t)((ui_detail[page]+1U)%(page==UI_PAGE_INFO?3U:page==UI_PAGE_IMPEDANCE?5U:7U));
         return 1U;
       }
+      if(tool_return_arm) {
+        if(page==UI_PAGE_INFO) tool_open=tool_redraw=1;
+        tool_return_arm=0;
+      }
       ui_page = page;
       ui_detail[page]=0U;
       if (page == UI_PAGE_NETWORK)
@@ -1197,7 +1315,13 @@ static uint8_t AppLcdUi_HandleTouch(uint8_t was_touched)
     }
     ui_pressed = hit;
     AppLcdUi_DrawButton(hit, 1U);
-    if (ui_page == UI_PAGE_3D) AppLcdUi_3dAction(button->action);
+    if (button->action == UI_ACT_TOOL_VIEW || button->action == UI_ACT_TOOL_LIBRARY)
+      OpenLibrary(button->action == UI_ACT_TOOL_VIEW);
+    else if (button->action==UI_ACT_TOOL_NEW) OpenNewTool();
+    else if (button->action==UI_ACT_TOOL_PROFILE) OpenActiveTool();
+    else if (button->action>=UI_ACT_TOOL_PAYLOAD && button->action<=UI_ACT_TOOL_ORIENTATION)
+      OpenToolShortcut((ToolCalibrationKind)(button->action-UI_ACT_TOOL_PAYLOAD));
+    else if (ui_page == UI_PAGE_3D) AppLcdUi_3dAction(button->action);
     else if (ui_page == UI_PAGE_GRAVITY || ui_page == UI_PAGE_IMPEDANCE || ui_page==UI_PAGE_ADMITTANCE) {
       if(button->action==UI_ACT_GRAV_FREE) AppLocalControl_Request(APP_LOCAL_FREE);
       else if(button->action==UI_ACT_GRAV_LOCK) AppLocalControl_Request(APP_LOCAL_LOCK);
@@ -1305,8 +1429,31 @@ static void AppLcdUi_Task(void *argument)
     frames++;
 
 #ifdef FW_NETBOOT_APP
-    if(UpdateModal(was_touched,&enter_page))continue;
+    if(UpdateModal(was_touched,&enter_page)) {
+      if (tool_open) { AppTool_CancelSample(tool_kind); tool_redraw = 1; }
+      continue;
+    }
 #endif
+    /* Tool library changes made while enabled reach flash at the next
+     * disable, whichever page is open (no-op with nothing queued). */
+    (void)AppTool_Flush();
+    if (tool_open) {
+      const int was_identifying=AppTool_AutoActive();
+      ToolPage_Frame(was_touched);
+      if (was_identifying && !AppTool_AutoActive()) {
+        /* Report after the complete fit has unwound, outside the motor task. */
+        printf("LCD: payload stack_min_free=%luB allocated=%luB\r\n",
+               (unsigned long)uxTaskGetStackHighWaterMark(NULL)*sizeof(StackType_t),
+               (unsigned long)DM_LCD_TOTAL_STACK_WORDS*sizeof(StackType_t));
+      }
+      if (!tool_open) {
+        enter_page = 1;
+        ui_pressed = UI_NO_BUTTON;
+        ui_slots[UI_SLOT_STATUS].valid = 0;
+        AppLcd_FillRect(0, 0, AppLcd_PhysicalWidth(), UI_NAV_H, UI_BG);
+      }
+      continue;
+    }
     if (AppLcdUi_HandleTouch(was_touched)) enter_page = 1U;
     if (enter_page)
     {
@@ -1355,6 +1502,8 @@ static void AppLcdUi_Task(void *argument)
 
 BaseType_t AppLcdUi_CreateTask(void)
 {
+  _Static_assert(DM_LCD_TOTAL_STACK_WORDS*sizeof(StackType_t)>=8192U,
+                 "LCD calibration requires stack space for IK, QR and exception frames");
   if (!AppLcd_Ready()) return pdPASS;
-  return xTaskCreate(AppLcdUi_Task, "lcd", DM_LCD_TASK_STACK, NULL, DM_LCD_TASK_PRIORITY, NULL);
+  return xTaskCreate(AppLcdUi_Task, "lcd", DM_LCD_TOTAL_STACK_WORDS, NULL, DM_LCD_TASK_PRIORITY, NULL);
 }

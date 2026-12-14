@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- The Tools pages now keep the 4.3-inch status bar and the 5-inch navigation tabs. Settings shortcuts open the active tool. You can switch saved tools from the library, edit individual parameters, review four TCP points together and apply a passing fit directly or keep it as a draft.
+
 - Fixed an LCD task stack overflow that could freeze the controller after the final payload move. The task now has 8 KiB of stack, uses a separate QR workspace and reports its minimum free stack after identification.
 
 - **Automatic payload identification moves the shoulder, elbow and wrist.** Keep the tool mounted. The arm enters the H7C `ready` pose, approaches 10 poses from both directions with J1 fixed and averages each pair to reduce friction bias. Both readings are available in the MCU log. The arm returns to `ready`, holds still for one second, then moves J1–J7 to their calibrated zero. Check clearance along the entire path, including the folded position, before starting.

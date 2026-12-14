@@ -24,8 +24,14 @@ static void AppLcdUi_DrawInfoPage(void)
       (unsigned)AppLcd_PhysicalWidth(),(unsigned)AppLcd_PhysicalHeight(),(unsigned)DM_LCD_FRAME_RATE_HZ);
     InfoLine(7,UI_TEXT,"Control: %u Hz | 8 motors",(unsigned)DM_CONTROL_HZ);
     InfoLine(8,UI_TEXT,"Profile: %s",dm_motor_runtime.profile_ready?"READY":"NOT READY");
-    InfoLine(9,UI_DIM,"Firmware version = Git tag/revision (+dirty)");
-    InfoLine(10,UI_DIM,"Tool settings below | tap SETTINGS again for motors");
+    if(AppTool_FlashFailed()) InfoLine(9,UI_RED,"Flash save failed. Retry at next disable.");
+    else if(AppTool_Unsaved()) InfoLine(9,UI_YELLOW,"Tool changes pending. Flash writes when disabled");
+    else InfoLine(9,UI_DIM,"Tap SETTINGS again for motors and PD");
+    const ArmNamedTool *active=&AppTool_Library()->applied;
+    const float *tcp=active->profile.tcp_m;
+    InfoLine(10,UI_HEADER,"Active  %s   %ld g   TCP mm  %ld / %ld / %ld",active->name,
+             lroundf(active->profile.mass_kg*1000.f),lroundf(tcp[0]*1000.f),
+             lroundf(tcp[1]*1000.f),lroundf(tcp[2]*1000.f));
 
   } else if(page==1U) {
     InfoLine(0,UI_HEADER,"MOTORS | MCU protocol encoding ranges");

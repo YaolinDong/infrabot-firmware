@@ -12,6 +12,7 @@
 #include "main.h"
 
 #include <math.h>
+#include <string.h>
 #include <stdlib.h>
 
 #define DEG2RAD(d)  ((d) * 0.017453293f)
@@ -244,28 +245,36 @@ static void AppLcd3d_DrawGrid(const Canvas *c)
   Disc(c, AppLcd3d_Project(o), 10, C3D_BASE);
 }
 
-/* Projected flange point and axis tips, computed once per frame. */
-static Projected tool_points[4];
+/* Base of TCP frame, its three axes, and the selected tool's CoM. */
+static Projected tool_points[5];
+static ArmToolProfile display_tool;
+
+void AppLcd3d_SetTool(const ArmToolProfile *profile)
+{
+  if (!memcmp(profile,&display_tool,sizeof(display_tool))) return;
+  display_tool=*profile;
+  AppLcd3d_Invalidate();
+}
 
 static void AppLcd3d_PrepareToolAxes(const float q[ARM_IK_AXES])
 {
-  float joints[ARM_IK_AXES + 1U][3], tool[3][3];
-
-  ArmIk_JointPoints(q, joints, tool);
-  const float *f = joints[ARM_IK_AXES];
-  tool_points[0] = AppLcd3d_Project(f);
-  for (uint8_t a = 0U; a < 3U; ++a)
-  {
-    const float tip[3] = {f[0] + tool[0][a] * C3D_TOOL_AXIS_M, f[1] + tool[1][a] * C3D_TOOL_AXIS_M,
-                          f[2] + tool[2][a] * C3D_TOOL_AXIS_M};
-    tool_points[a + 1U] = AppLcd3d_Project(tip);
+  ArmIkPose tcp;
+  float com[3];
+  ArmIk_ToolPose(q,display_tool.tcp_m,display_tool.rpy_rad,&tcp,display_tool.com_m,com);
+  tool_points[0]=AppLcd3d_Project(tcp.position);
+  for (unsigned a=0; a<3; ++a) {
+    float tip[3];
+    for (unsigned j=0; j<3; ++j) tip[j]=tcp.position[j]+tcp.rotation[j][a]*C3D_TOOL_AXIS_M;
+    tool_points[a+1]=AppLcd3d_Project(tip);
   }
+  tool_points[4]=display_tool.mass_kg>0.f ? AppLcd3d_Project(com) : tool_points[0];
 }
 
 static void AppLcd3d_DrawToolAxes(const Canvas *c)
 {
-  const uint16_t colors[3] = {C3D_AXIS_X, C3D_AXIS_Y, C3D_AXIS_Z};
-  for (uint8_t a = 0U; a < 3U; ++a) Line(c, tool_points[0], tool_points[a + 1U], 3, colors[a]);
+  const uint16_t colors[3]={C3D_AXIS_X,C3D_AXIS_Y,C3D_AXIS_Z};
+  for (unsigned a=0; a<3; ++a) Line(c,tool_points[0],tool_points[a+1],3,colors[a]);
+  if (display_tool.mass_kg>0.f) Disc(c,tool_points[4],4,APP_LCD_RGB565(255,211,32));
 }
 
 /* ---- Solid model: painter's sort, flat shading, both sides ------------- */
@@ -552,17 +561,17 @@ static Rect AppLcd3d_ModelBounds(uint16_t w, uint16_t h)
 {
   float x0 = tool_points[0].sx, x1 = x0;
   float y0 = tool_points[0].sy, y1 = y0;
-  for (uint32_t n = 0U; n < APP_LCD_MESH_TOTAL_VERTICES + 4U; ++n)
+  for (uint32_t n = 0U; n < APP_LCD_MESH_TOTAL_VERTICES + 5U; ++n)
   {
     const Projected *p = n < APP_LCD_MESH_TOTAL_VERTICES ? &solid_vertices[n] :
                          &tool_points[n - APP_LCD_MESH_TOTAL_VERTICES];
     x0 = fminf(x0, p->sx); x1 = fmaxf(x1, p->sx);
     y0 = fminf(y0, p->sy); y1 = fmaxf(y1, p->sy);
   }
-  const Rect r = {(int16_t)fminf((float)w, fmaxf(0.0f, x0 - 2.0f)),
-                  (int16_t)fminf((float)h, fmaxf(0.0f, y0 - 2.0f)),
-                  (int16_t)fminf((float)w, fmaxf(0.0f, x1 + 3.0f)),
-                  (int16_t)fminf((float)h, fmaxf(0.0f, y1 + 3.0f))};
+  const Rect r = {(int16_t)fminf((float)w, fmaxf(0.0f, x0 - 5.0f)),
+                  (int16_t)fminf((float)h, fmaxf(0.0f, y0 - 5.0f)),
+                  (int16_t)fminf((float)w, fmaxf(0.0f, x1 + 6.0f)),
+                  (int16_t)fminf((float)h, fmaxf(0.0f, y1 + 6.0f))};
   return r;
 }
 

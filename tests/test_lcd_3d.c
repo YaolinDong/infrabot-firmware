@@ -362,6 +362,33 @@ static void TestOrbitFrames(void)
   printf("160 moving/orbiting frames match full canvas (%u reduced scene updates)\n", reduced);
 }
 
+static void TestToolPreview(void)
+{
+  /* A stationary arm must redraw when a different tool is selected. */
+  const ArmToolProfile preview={.mass_kg=.4f,.tcp_m={.14f,-.01f,.02f},
+                                 .com_m={.08f,.02f,0},.rpy_rad={0,.3f,.7f}};
+  AppLcd3d_SetTool(&preview);
+  assert(RenderChecked(0,49,584,431));
+  float q[7],com[3];
+  for(unsigned j=0;j<7;++j) q[j]=(dm_motors[j].position-dm_motor_runtime.zero_offset[j])*DM_MOTOR_DIRECTION(j);
+  ArmIkPose active,p;
+  ArmIk_Forward(q,&active);
+  ArmIk_ToolPose(q,preview.tcp_m,preview.rpy_rad,&p,preview.com_m,com);
+  assert(fabsf(p.position[0]-active.position[0])+fabsf(p.position[1]-active.position[1])>.001f);
+  Projected marker=AppLcd3d_Project(com), origin=AppLcd3d_Project(p.position);
+  assert(fabsf(marker.sx-tool_points[4].sx)<.001f && fabsf(marker.sy-tool_points[4].sy)<.001f);
+  assert(fabsf(origin.sx-tool_points[0].sx)<.001f && fabsf(origin.sy-tool_points[0].sy)<.001f);
+  for(unsigned axis=0;axis<3;++axis) {
+    float tip[3];
+    for(unsigned j=0;j<3;++j) tip[j]=p.position[j]+C3D_TOOL_AXIS_M*p.rotation[j][axis];
+    Projected end=AppLcd3d_Project(tip);
+    assert(fabsf(end.sx-tool_points[axis+1].sx)<.001f && fabsf(end.sy-tool_points[axis+1].sy)<.001f);
+  }
+  CheckReference(0,49,584,431);
+  AppLcd3d_SetTool(&preview);
+  assert(!RenderChecked(0,49,584,431));
+}
+
 int main(void)
 {
   TestSpans();
@@ -371,6 +398,7 @@ int main(void)
   TestPartialFrames();
   TestBufferTransitions();
   TestOrbitFrames();
+  TestToolPreview();
   puts("LCD raster coverage, clipping, packed stores and cache/DMA lifecycle passed");
   return 0;
 }

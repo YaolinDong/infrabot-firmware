@@ -114,7 +114,7 @@ static const uint8_t small_enter_action[SP_COUNT] = {
 typedef enum
 {
   SA_NONE, SA_BACK, SA_STOP, SA_TILE, SA_VIEW, SA_ENABLE, SA_DISABLE, SA_RESUME,
-  SA_ENTER, SA_FREE, SA_LOCK, SA_BIAS, SA_VIEW3D, SA_KEY, SA_LANGUAGE, SA_TOOL
+  SA_ENTER, SA_FREE, SA_LOCK, SA_BIAS, SA_VIEW3D, SA_KEY, SA_LANGUAGE, SA_TOOL, SA_LIBRARY, SA_TOOL_VIEW
 } SmallAction;
 
 typedef struct
@@ -357,7 +357,10 @@ static void SmallUi_Pose(char xyz[3][16], char rpy[3][16])
   ArmIkPose pose;
   for (unsigned i = 0U; i < ARM_IK_AXES; ++i)
     q[i] = (dm_motors[i].position - dm_motor_runtime.zero_offset[i]) * DM_MOTOR_DIRECTION(i);
-  ArmIk_Forward(q, &pose);
+  if (small_ui.page==SP_3D) {
+    const ArmToolProfile *tool=&displayed_tool()->profile;
+    ArmIk_ToolPose(q,tool->tcp_m,tool->rpy_rad,&pose,NULL,NULL);
+  } else ArmIk_Forward(q,&pose);
   for (unsigned i = 0U; i < 3U; ++i) AppLcdUi_Fixed(xyz[i], 16, pose.position[i] * 1000.0f, 1U);
   const float (*r)[3] = pose.rotation;
   AppLcdUi_Fixed(rpy[0], 16, atan2f(r[2][1], r[2][2]) * 57.2957795f, 1U);
@@ -1250,6 +1253,7 @@ static uint8_t SmallUi_Draw3d(uint8_t enter)
       SmallUi_PutButton(402U, 102U, 74U, 26U, SA_VIEW3D, APP_LCD3D_VIEW_TOP, TR("TOP"), S_BUTTON, S_TEXT);
     }
     const uint32_t start = DWT->CYCCNT;
+    AppLcd3d_SetTool(&displayed_tool()->profile);
     drawn = AppLcd3d_Render(0U, S_3D_Y, S_3D_W, S_3D_H);
     if (drawn)
     {
@@ -1264,13 +1268,16 @@ static uint8_t SmallUi_Draw3d(uint8_t enter)
   ui_3d_text_tick = now;
   char xyz[3][16], rpy[3][16];
   SmallUi_Pose(xyz, rpy);
-  SmallUi_Text(SS_SIDE(0U), 328U, 136U, 18U, "TCP mm", S_ACCENT, S_BG);
+  SmallUi_Text(SS_SIDE(0U),328,136,18,"TCP mm",S_ACCENT,S_BG);
   for (unsigned i = 0U; i < 3U; ++i)
     SmallUi_Textf(SS_SIDE(1U + i), 328U, (uint16_t)(154U + i * 18U), 18U, S_TEXT, S_BG, "%c %9s", "XYZ"[i], xyz[i]);
   if (small_ui.view == 0U)
   {
-    SmallUi_Textf(SS_SIDE(4U), 328U, 214U, 18U, S_DIM, S_BG, TR("draw %lu us"), (unsigned long)ui_3d_us);
-    SmallUi_Textf(SS_SIDE(5U), 328U, 232U, 18U, S_DIM, S_BG, TR("max  %lu us"), (unsigned long)ui_3d_max_us);
+    if (enter) {
+      char name[24];
+      snprintf(name,sizeof(name),"%s %s",TR("Tool"),displayed_tool()->name);
+      SmallUi_PutButton(324,212,152,32,SA_TOOL_VIEW,0,name,S_BUTTON,S_TEXT);
+    }
     SmallUi_Text(SS_SIDE(6U), 328U, 250U, 18U, TR("Drag to rotate"), S_DIM, S_BG);
     return drawn;
   }
@@ -1448,6 +1455,8 @@ static void SmallUi_DrawSettings(uint8_t enter)
   if (enter) SmallUi_Card(4U, 72U, 472U, 196U, NULL);
   if (small_ui.view == 4U) {
     if (enter) {
+      SmallUi_PutButton(12,170,220,52,SA_LIBRARY,0,TR("Tool library"),S_BUTTON,S_TEXT);
+      SmallUi_PutButton(248,170,220,52,SA_TOOL,TOOL_ORIENTATION,TR("TCP axes"),S_BUTTON,S_TEXT);
       SmallUi_PutButton(12, 100, 220, 52, SA_TOOL, TOOL_PAYLOAD, TR("Payload ID"), S_BUTTON, S_TEXT);
       SmallUi_PutButton(248, 100, 220, 52, SA_TOOL, TOOL_TCP, TR("TCP calibration"), S_BUTTON, S_TEXT);
     }
@@ -1609,6 +1618,8 @@ static uint8_t SmallUi_Press(uint8_t i)
     case SA_LOCK:    AppLocalControl_Request(APP_LOCAL_LOCK); break;
     case SA_BIAS:    AppAdmittance_SetBiasLearning(!AppAdmittance_BiasLearning()); break;
     case SA_VIEW3D:  AppLcd3d_SetView((AppLcd3dView)b.arg); break;
+    case SA_LIBRARY: OpenLibrary(0); break;
+    case SA_TOOL_VIEW: OpenLibrary(1); break;
     case SA_TOOL: OpenTool((ToolCalibrationKind)b.arg); break;
     case SA_LANGUAGE:
       if (SmallUi_SetLanguage(b.arg)) return 1U;

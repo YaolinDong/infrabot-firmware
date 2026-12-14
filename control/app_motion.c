@@ -20,11 +20,22 @@ static volatile uint8_t pending, reply_pending, cancel_requested;
 static uint32_t rx_count, mailbox_drops;
 /* This move's failure has started (or came from) a controlled stop. */
 static uint8_t stop_reported;
+static uint64_t local_session;
+static uint32_t local_runs;
+static volatile uint32_t local_fed_ms;
+static AppMotionTorque local_torque;
 
 static uint64_t AppMotion_TimeUs(void *context)
 {
   (void)context;
   return platform_now_us();
+}
+
+/* A local session has no PC: no owner address, its own session number. */
+static uint8_t local_owned(void)
+{
+  return motion.owned && local_session && motion.session == local_session &&
+         !owner_ip && !owner_port;
 }
 
 uint8_t AppMotion_Owned(void)
@@ -50,6 +61,10 @@ uint8_t AppMotion_ReleaseHold(void)
 {
   if (pending || cancel_requested ||
       (motion.owned && motion.state != ARM_DONE && motion.state != ARM_FAILED)) return 0U;
+  /* A local session between its moves carries the gravity feed-forward that
+   * a mode switch would clear (the arm would drop by its PD sag): only its
+   * owner ends it (AppMotion_EndLocal), or a stop. */
+  if (local_owned() && motion.state != ARM_FAILED) return 0U;
   if (motion.owned) ArmMotion_Cancel(&motion);
   return 1U;
 }
@@ -188,10 +203,9 @@ void AppMotion_PrintStatus(void)
                  (unsigned long)age);
 }
 
-void AppMotion_Tick(uint8_t enabling)
+/* The planner's view of the drives this tick. */
+static void read_feedback(ArmMoveFeedback *out, uint8_t enabling, uint32_t now)
 {
-  if (!motion.owned && !pending && !cancel_requested) return;
-  const uint32_t now = platform_now_ms();
   ArmMoveFeedback fb = {0};
   platform_enter_critical();
   fb.ready = !enabling && dm_motor_runtime.control_enabled &&
@@ -226,6 +240,62 @@ void AppMotion_Tick(uint8_t enabling)
   fb.time_source = (ArmIkTimeSource)AppMotion_TimeUs;
   fb.time_source_context = NULL;
   platform_exit_critical();
+  *out = fb;
+}
+
+
+uint8_t AppMotion_LocalOwned(void) { return local_owned(); }
+uint8_t AppMotion_EndLocal(void)
+{
+  if (!local_owned() || motion.state != ARM_DONE || pending || cancel_requested) return 0U;
+  ArmMotion_Cancel(&motion);
+  return 1U;
+}
+void AppMotion_FeedLocal(void) { local_fed_ms = platform_now_ms(); }
+
+void AppMotion_LocalStatus(AppMotionLocalStatus *out)
+{
+  platform_enter_critical();
+  out->owned = local_owned();
+  out->id = out->owned ? motion.id : 0U;
+  out->state = motion.state;
+  out->reason = motion.reason;
+  out->max_error = motion.max_error;
+  platform_exit_critical();
+}
+
+uint8_t AppMotion_StartLocal(const ArmMoveCommand *command, AppMotionTorque torque,
+                             uint8_t enabling, uint32_t *id)
+{
+  if (pending || cancel_requested || !torque) return ARM_BUSY;
+  if (motion.owned && !local_owned()) return ARM_BAD_SESSION;
+  if (eth_udp_command.control_mode != DM_ETH_CONTROL_NRT_JOINT) return ARM_UNSUPPORTED;
+  const uint32_t now = platform_now_ms();
+  ArmMoveFeedback fb;
+  read_feedback(&fb, enabling, now);
+  const uint8_t fresh = !motion.owned;
+  /* The first segment starts where the arm is: it carries the model's
+   * gravity torque, so the hold's PD sag (no feed-forward) is not a step to
+   * make up.  Later segments continue from the previous command. */
+  if (fresh) fb.command_valid = 0U;
+  /* A closed session never reopens: every local run gets a new number. */
+  const uint64_t session = fresh ? APP_MOTION_LOCAL_SESSION | (uint64_t)(local_runs + 1U) : local_session;
+  const uint8_t result = ArmMotion_Request(&motion, ARM_MOVEJ, session,
+                                           fresh ? 1U : motion.id + 1U, command, &fb, now);
+  if (result != ARM_OK) return result;
+  if (fresh) { ++local_runs; local_session = session; owner_ip = 0U; owner_port = 0U; }
+  local_torque = torque;
+  local_fed_ms = now;
+  if (id) *id = motion.id;
+  return ARM_OK;
+}
+
+void AppMotion_Tick(uint8_t enabling)
+{
+  if (!motion.owned && !pending && !cancel_requested) return;
+  const uint32_t now = platform_now_ms();
+  ArmMoveFeedback fb;
+  read_feedback(&fb, enabling, now);
 
   if (cancel_requested) {
     /* 1: DISABLE (the drives go off), 2: the arm alone disabled. */
@@ -241,6 +311,12 @@ void AppMotion_Tick(uint8_t enabling)
   /* Disabled without a cancel (a register read found a drive in another
    * control mode, app_damiao.c): the latched failure ends with the drives. */
   if (motion.owned && motion.state == ARM_FAILED && !dm_motor_runtime.control_enabled) ArmMotion_Cancel(&motion);
+  /* A local session is alive while the LCD keeps feeding it; without that it
+   * fails like a PC move whose heartbeat stopped (a controlled stop). */
+  const uint8_t local = local_owned();
+  if (local && motion.state != ARM_FAILED &&
+      (int32_t)(now - local_fed_ms) <= (int32_t)APP_MOTION_LOCAL_FEED_MS)
+    motion.last_heartbeat_ms = now;
   /* Test the watchdog BEFORE accepting a late heartbeat: late packets must
    * not hide a communication outage or revive a failed trajectory. */
   ArmMotion_Tick(&motion, &fb, now);
@@ -272,6 +348,12 @@ void AppMotion_Tick(uint8_t enabling)
     if (was_owned && !motion.owned && !was_failed)
       AppSafety_Stop(INFRABOT_STOP_REQUESTED, INFRABOT_NO_JOINT, 0U);
   }
+  /* A local joint move carries the gravity model's torque at its commanded
+   * pose (no constant feed-forward from a PC); a model failure fails it. */
+  const uint8_t local_move = local_owned() && !motion.cartesian;
+  float gravity[ARM_AXES] = {0};
+  if (local_move && motion.state != ARM_FAILED && !local_torque(motion.position, gravity))
+    ArmMotion_Fail(&motion, ARM_INVALID);
   if (motion.owned && motion.state == ARM_FAILED) {
     /* Keep the failure latched for the PC (DMOS) until it cancels, switches
      * mode or disables; the arm makes a controlled stop instead of losing
@@ -294,7 +376,8 @@ void AppMotion_Tick(uint8_t enabling)
                                  motion.command.kp[i];
       eth_udp_command.target_kd[i] = motion.cartesian ? motion.cartesian_command.kd[i] :
                                  motion.command.kd[i];
-      eth_udp_command.target_torque[i] = motion.cartesian ? 0.0f : motion.command.torque[i];
+      eth_udp_command.target_torque[i] = motion.cartesian ? 0.0f : local_move ? gravity[i] :
+                                         motion.command.torque[i];
       eth_udp_command.velocity_limit[i] = motion.cartesian ?
                                      motion.cartesian_command.velocity_max[i] :
                                      motion.command.velocity_max[i];

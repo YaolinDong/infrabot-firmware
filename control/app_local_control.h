@@ -14,4 +14,19 @@ uint8_t AppLocalControl_SetupPending(void);
 void AppLocalControl_Process(void);
 void AppLocalControl_Status(AppLocalControlStatus *out);
 const char *AppLocalControl_Message(const AppLocalControlStatus *status);
+
+/* MCU-local joint moves for the tool page's automatic payload routine.  The
+ * LCD posts one target (J1-J7, rad; speed rad/s); the control task switches an
+ * IDLE hold to NRT joint mode and runs it as a local motion session
+ * (app_motion.h).  A STOP or DISABLE drops a queued request.  Returns 0 while
+ * the previous request is still queued. */
+uint8_t AppLocalControl_RequestMove(const float target[7], float speed);
+/* Ends the local session: a finished one returns to a local IDLE hold, one
+ * still moving makes a controlled stop. */
+void AppLocalControl_EndMoves(void);
+/* The last processed request: its number (1, 2, ... per RequestMove), the
+ * motion id it started (AppMotion_LocalStatus) and its result: 0 = started,
+ * else an INFRABOT_REPLY_* code or 0x80 | an ARM_* result. */
+typedef struct { uint32_t requested, processed, id; uint8_t result; } AppLocalMoveReply;
+void AppLocalControl_MoveReply(AppLocalMoveReply *out);
 #endif

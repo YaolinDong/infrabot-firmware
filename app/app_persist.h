@@ -6,8 +6,10 @@
 #include <stdint.h>
 #include "tool_calibration.h"
 
-uint8_t AppPersist_LoadTool(ArmToolProfile *tool);
-uint8_t AppPersist_SaveTool(const ArmToolProfile *tool);
+uint8_t AppPersist_LoadTools(ArmToolLibrary *library);
+typedef enum { APP_TOOL_STORE, APP_TOOL_ACTIVATE, APP_TOOL_DELETE } AppToolWrite;
+/* STORE updates library data; ACTIVATE records an independent snapshot. */
+uint8_t AppPersist_WriteTool(AppToolWrite op, unsigned id, const ArmNamedTool *tool);
 
 /* Load/save the MCU-side calibration marker and arm control profile in the
  * reserved STM32H743 sector.  The motor-side 0xFE zero is still stored by each

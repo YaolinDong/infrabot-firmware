@@ -177,10 +177,9 @@ static Pose origin_pose(JointSpec spec)
   return out;
 }
 
-/* Position-only tool calibration keeps the flange axes. Store the active
- * endpoint in Link_7 coordinates so FK, IK and Jacobians use one endpoint. */
-static Vec3 active_tip;
-static int tcp_offset_active;
+/* Cached in Link_7 coordinates for the real-time FK and IK paths. */
+static Pose active_tip;
+static int tool_frame_active;
 
 void ArmIk_FlangePointInLink7(const float point[3], float out[3])
 {
@@ -189,22 +188,30 @@ void ArmIk_FlangePointInLink7(const float point[3], float out[3])
   out[0] = tip.x; out[1] = tip.y; out[2] = tip.z;
 }
 
+static Pose tool_transform(const float offset[3], const float angles[3])
+{
+  const Pose relative = {{offset[0],offset[1],offset[2]},rpy((Vec3){angles[0],angles[1],angles[2]})};
+  return relative;
+}
+
+void ArmIk_SetToolFrame(const float offset[3], const float angles[3])
+{
+  active_tip = compose_pose(k_flange, tool_transform(offset, angles));
+  tool_frame_active = offset[0] || offset[1] || offset[2] || angles[0] || angles[1] || angles[2];
+}
+
 void ArmIk_SetTcpOffset(const float offset[3])
 {
-  float tip[3];
-  ArmIk_FlangePointInLink7(offset, tip);
-  active_tip = (Vec3){tip[0], tip[1], tip[2]};
-  tcp_offset_active = offset[0] != 0.f || offset[1] != 0.f || offset[2] != 0.f;
+  const float zero[3] = {0};
+  ArmIk_SetToolFrame(offset, zero);
 }
 
 static Pose endpoint(void)
 {
-  Pose tool = k_flange;
-  if (tcp_offset_active) tool.position = active_tip;
-  return tool;
+  return tool_frame_active ? active_tip : k_flange;
 }
 
-static void forward_internal(const float q[ARM_IK_AXES], Pose *out)
+static void forward_to(const float q[ARM_IK_AXES], Pose tip, Pose *out)
 {
   Pose current = {{0.0f, 0.0f, 0.0f}, identity3()};
   for (uint8_t i = 0U; i < ARM_IK_AXES; ++i) {
@@ -212,7 +219,12 @@ static void forward_internal(const float q[ARM_IK_AXES], Pose *out)
     const Pose rotation = {{0.0f, 0.0f, 0.0f}, axis_angle(k_joint_specs[i].axis, q[i])};
     current = compose_pose(frame, rotation);
   }
-  *out = compose_pose(current, endpoint());
+  *out = compose_pose(current, tip);
+}
+
+static void forward_internal(const float q[7], Pose *out)
+{
+  forward_to(q, endpoint(), out);
 }
 
 static void jacobian_internal(const float q[ARM_IK_AXES], Jacobian *out,Pose *pose, Pose tool)
@@ -711,6 +723,19 @@ static void forward_jacobian(const float q[7],ArmIkPose *pose,float linear[3][7]
   pose->position[0]=p.position.x;pose->position[1]=p.position.y;pose->position[2]=p.position.z;
   memcpy(pose->rotation,p.rotation.m,sizeof(pose->rotation));memcpy(linear,j.linear,sizeof(j.linear));memcpy(angular,j.angular,sizeof(j.angular));
 }
+void ArmIk_ToolPose(const float q[7], const float offset[3], const float angles[3],
+                    ArmIkPose *pose, const float com[3], float com_base[3])
+{
+  Pose flange;
+  forward_to(q, k_flange, &flange);
+  const Pose tool = compose_pose(flange, tool_transform(offset, angles));
+  store_frame(&tool, pose->rotation, pose->position);
+  if (com && com_base) {
+    const Vec3 c = add3(flange.position, multiply_vec3(flange.rotation,(Vec3){com[0],com[1],com[2]}));
+    com_base[0]=c.x; com_base[1]=c.y; com_base[2]=c.z;
+  }
+}
+
 void ArmIk_ForwardJacobian(const float q[7], ArmIkPose *pose, float linear[3][7], float angular[3][7])
 {
   forward_jacobian(q, pose, linear, angular, endpoint());

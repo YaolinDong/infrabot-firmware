@@ -332,6 +332,10 @@ CTRL_MODE、PMAX、VMAX、TMAX，与固件表（`dm_motors[]`：MIT 编码和遥
 外部控制模式下关掉 GUI、拔网线、move 结束后 PC 离开，机械臂都刹停并保持使能。
 撤去力矩需要 PC 明确发 DISABLE 或操作者点击 LCD 首页 `DISABLE ARM`。
 LCD 本地保持及 `GRAVITY_FREE/LOCK` 不依赖 PC 心跳；切回外部 RT/NRT 模式恢复原有通信看门狗。
+MCU 只在一种情况下自己走轨迹：操作者在工具页点“开始”负载辨识（`app_tool.c`）。它以本地会话
+（`AppMotion_StartLocal`，NRT 关节模式）逐段执行点到点运动，只动 J5–J7；会话期间 PC 的 movej/movep
+回 `ARM_BAD_SESSION`，PC 的模式切换回“忙”。LCD 任务每帧喂会话，停喂 0.5 s 后按心跳丢失失败。
+STOP、驱动故障、跟随失败都走下面同一套受控停止，从不失能。
 
 1. **离开控制模式**：立即回到 IDLE（RT 流和 movej/movep 不再被接受，还在发流的程序会被明确拒收）；进行中的
    movej/movep 结束（失败原因照常在 DMOS 里锁存，直到 PC 取消、切换模式或失能），RT 笛卡尔跟踪器复位。

@@ -276,12 +276,17 @@ static void AppPersist_ReadUi(DM_UiFlashRecord_t *record)
  * preceding profile is still readable. Other sector saves compact the log. */
 typedef struct {
   uint32_t version_magic;
-  ArmToolProfile tool;
-  uint32_t reserved[7];
+  union {
+    struct { float mass, com[3], tcp[3]; uint32_t reserved[7]; } legacy;
+    struct { uint8_t id, active; char name[TOOL_NAME_BYTES]; ArmToolProfile profile; } item;
+    struct { uint16_t revision; char name[TOOL_NAME_BYTES]; ArmToolProfile profile; } named;
+  };
   uint32_t crc32;
 } ToolRecord;
 _Static_assert(sizeof(ToolRecord) == 64, "tool record alignment");
 #define TOOL_RECORD_V1 0x31544D44U
+#define TOOL_RECORD_V2 0x32544D44U
+#define TOOL_RECORD_V3 0x33544D00U /* low byte: operation + stable slot */
 #define TOOL_RECORD_COUNT ((128U * 1024U - DM_PERSIST_SPAN) / sizeof(ToolRecord))
 
 static void read_tool_slot(unsigned i, ToolRecord *r)
@@ -291,32 +296,94 @@ static void read_tool_slot(unsigned i, ToolRecord *r)
   memcpy(r, (const void *)addr, sizeof(*r));
 }
 
-/* Return the first unused slot; keep the latest valid committed profile. */
-static unsigned scan_tools(ToolRecord *latest)
+/* Replay both formats in the same order. An old deployment has exactly
+ * one tool. Its flange axes correspond to zero rotation in the new format. */
+static unsigned scan_tools(ArmToolLibrary *lib, uint8_t *found)
 {
-  memset(latest, 0, sizeof(*latest));
-  for (unsigned i = 0; i < TOOL_RECORD_COUNT; ++i) {
+  memset(lib,0,sizeof(*lib));
+  lib->active=TOOL_FLANGE_ID;
+  strcpy(lib->applied.name,"Flange");
+  *found=0;
+  for (unsigned i=0; i<TOOL_RECORD_COUNT; ++i) {
     ToolRecord r;
-    read_tool_slot(i, &r);
+    read_tool_slot(i,&r);
     if (r.version_magic == UINT32_MAX) {
       ToolRecord erased;
-      memset(&erased, 0xff, sizeof(erased));
-      if (!memcmp(&erased, &r, sizeof(r))) return i;
+      memset(&erased,0xff,sizeof(erased));
+      if (!memcmp(&erased,&r,sizeof(r))) return i;
     }
-    if (r.version_magic == TOOL_RECORD_V1 && ToolProfile_Valid(&r.tool) &&
-        r.crc32 == AppPersist_Crc32((const uint8_t *)&r, offsetof(ToolRecord, crc32)))
-      *latest = r;
+    if (r.crc32 != AppPersist_Crc32((const uint8_t *)&r,offsetof(ToolRecord,crc32))) continue;
+    if (r.version_magic == TOOL_RECORD_V1) {
+      ArmToolProfile p={.mass_kg=r.legacy.mass};
+      memcpy(p.com_m,r.legacy.com,sizeof(p.com_m));
+      memcpy(p.tcp_m,r.legacy.tcp,sizeof(p.tcp_m));
+      if (!ToolProfile_Valid(&p)) continue;
+      lib->count=1;
+      lib->tools[0]=(ArmNamedTool){.name="Tool 1",.revision=1,.profile=p};
+      lib->active=0;
+      lib->applied=lib->tools[0];
+    } else if (r.version_magic == TOOL_RECORD_V2) {
+      const unsigned id=r.item.id;
+      if (id>=TOOL_LIBRARY_SIZE || r.item.active>=TOOL_LIBRARY_SIZE ||
+          !ToolName_Valid(r.item.name) || !ToolProfile_Valid(&r.item.profile)) continue;
+      /* V2 had an implicit Tool 1 even on erased flash: its first record can be ID 1. */
+      if (!lib->count && id<=1) {
+        lib->count=1;
+        lib->tools[0]=(ArmNamedTool){.name="Tool 1",.revision=1};
+      }
+      if (id>lib->count) continue;
+      if (id==lib->count) ++lib->count;
+      memcpy(lib->tools[id].name,r.item.name,TOOL_NAME_BYTES);
+      lib->tools[id].profile=r.item.profile;
+      lib->tools[id].revision=1;
+      if (r.item.active<lib->count) {
+        lib->active=r.item.active;
+        lib->applied=lib->tools[lib->active];
+      }
+    } else if ((r.version_magic & 0xffffff00U)==TOOL_RECORD_V3) {
+      unsigned id=r.version_magic & 15U;
+      unsigned op=(r.version_magic >> 4) & 15U;
+      if (op==APP_TOOL_ACTIVATE && id==TOOL_FLANGE_ID) {
+        lib->active=id;
+        lib->applied=(ArmNamedTool){.name="Flange"};
+      } else if (id>=TOOL_LIBRARY_SIZE) continue;
+      else if (op==APP_TOOL_DELETE && id!=lib->active) {
+        memset(&lib->tools[id],0,sizeof(lib->tools[id]));
+      } else if ((op==APP_TOOL_STORE || op==APP_TOOL_ACTIVATE) && r.named.revision &&
+                 ToolName_Valid(r.named.name) && ToolProfile_Valid(&r.named.profile)) {
+        ArmNamedTool t={.revision=r.named.revision,.profile=r.named.profile};
+        memcpy(t.name,r.named.name,sizeof(t.name));
+        if (op==APP_TOOL_STORE) {
+          lib->tools[id]=t;
+          if (lib->count<=id) lib->count=id+1;
+        } else if (lib->tools[id].name[0]) {
+          lib->active=id;
+          lib->applied=t;
+        }
+      } else continue;
+    } else continue;
+    *found=1;
   }
   return TOOL_RECORD_COUNT;
 }
 
-uint8_t AppPersist_LoadTool(ArmToolProfile *tool)
+uint8_t AppPersist_LoadTools(ArmToolLibrary *lib)
 {
-  ToolRecord r;
-  scan_tools(&r);
-  if (r.version_magic != TOOL_RECORD_V1) return 0;
-  *tool = r.tool;
-  return 1;
+  uint8_t found;
+  scan_tools(lib,&found);
+  return found;
+}
+
+static ToolRecord tool_record(AppToolWrite op, unsigned id, const ArmNamedTool *t)
+{
+  ToolRecord r={.version_magic=TOOL_RECORD_V3 | ((uint32_t)op<<4) | id};
+  if (t) {
+    r.named.revision=t->revision;
+    memcpy(r.named.name,t->name,TOOL_NAME_BYTES);
+    r.named.profile=t->profile;
+  }
+  r.crc32=AppPersist_Crc32((const uint8_t *)&r,offsetof(ToolRecord,crc32));
+  return r;
 }
 
 static HAL_StatusTypeDef program_tool(unsigned slot, const ToolRecord *r)
@@ -339,8 +406,8 @@ static HAL_StatusTypeDef program_tool(unsigned slot, const ToolRecord *r)
 static uint8_t AppPersist_WriteSector(const void *control, const DM_NetFlashRecord_t *net,
                                       const DM_UiFlashRecord_t *ui)
 {
-  ToolRecord keep;
-  scan_tools(&keep);
+  ArmToolLibrary keep;
+  const uint8_t have_tools=AppPersist_LoadTools(&keep);
   HAL_StatusTypeDef status = HAL_FLASH_Unlock();
   if (status != HAL_OK)
   {
@@ -377,7 +444,16 @@ static uint8_t AppPersist_WriteSector(const void *control, const DM_NetFlashReco
     status = HAL_FLASH_Program(FLASH_TYPEPROGRAM_FLASHWORD, DM_UI_FLASH_ADDRESS,
                                (uint32_t)flash_word);
   }
-  if (status == HAL_OK && keep.version_magic == TOOL_RECORD_V1) status = program_tool(0, &keep);
+  unsigned slot=0;
+  for (unsigned i=0; have_tools && i<keep.count && status==HAL_OK; ++i) {
+    if (!keep.tools[i].name[0]) continue;
+    const ToolRecord record=tool_record(APP_TOOL_STORE,i,&keep.tools[i]);
+    status=program_tool(slot++,&record);
+  }
+  if (have_tools && status==HAL_OK) {
+    const ToolRecord record=tool_record(APP_TOOL_ACTIVATE,keep.active,&keep.applied);
+    status=program_tool(slot,&record);
+  }
   (void)HAL_FLASH_Lock();
   if (status == HAL_OK)
   {
@@ -612,23 +688,31 @@ uint8_t AppPersist_SaveLanguage(uint8_t language)
   return written;
 }
 
-uint8_t AppPersist_SaveTool(const ArmToolProfile *tool)
+uint8_t AppPersist_WriteTool(AppToolWrite op, unsigned id, const ArmNamedTool *tool)
 {
-  if (!ToolProfile_Valid(tool) || !AppPersist_TryLock()) return 0;
-  ToolRecord previous, record = {.version_magic = TOOL_RECORD_V1, .tool = *tool};
-  const unsigned slot = scan_tools(&previous);
-  uint8_t ok = 0;
-  if (previous.version_magic && !memcmp(tool, &previous.tool, sizeof(*tool))) {
-    ok = 1;
-  } else if (slot < TOOL_RECORD_COUNT) {
-    record.crc32 = AppPersist_Crc32((const uint8_t *)&record, offsetof(ToolRecord, crc32));
-    if (HAL_FLASH_Unlock() == HAL_OK) {
-      __HAL_FLASH_CLEAR_FLAG(FLASH_FLAG_ALL_ERRORS_BANK2);
-      ok = program_tool(slot, &record) == HAL_OK;
-      (void)HAL_FLASH_Lock();
-    }
-  } else {
-    printf("TOOL: configuration sector full; existing profile preserved\r\n");
+  if (id>TOOL_FLANGE_ID || (id==TOOL_FLANGE_ID && op!=APP_TOOL_ACTIVATE) ||
+      op>APP_TOOL_DELETE || !tool || !ToolName_Valid(tool->name) ||
+      !ToolProfile_Valid(&tool->profile) || !AppPersist_TryLock()) return 0;
+  ArmToolLibrary lib;
+  uint8_t found;
+  const unsigned slot=scan_tools(&lib,&found);
+  int valid=1;
+  if (id<TOOL_LIBRARY_SIZE) {
+    const ArmNamedTool *previous=&lib.tools[id];
+    if (op==APP_TOOL_STORE) {
+      valid=tool->revision && strcmp(tool->name,"Flange");
+      for (unsigned i=0;i<lib.count;++i)
+        if (i!=id && !strcmp(lib.tools[i].name,tool->name)) valid=0;
+    } else if (op==APP_TOOL_DELETE) valid=previous->name[0] && id!=lib.active;
+    else valid=previous->name[0] && !memcmp(previous,tool,sizeof(*tool));
+  }
+  uint8_t ok=0;
+  if (valid && op==APP_TOOL_ACTIVATE && lib.active==id && !memcmp(tool,&lib.applied,sizeof(*tool))) ok=1;
+  else if (valid && slot<TOOL_RECORD_COUNT && HAL_FLASH_Unlock()==HAL_OK) {
+    const ToolRecord record=tool_record(op,id,tool);
+    __HAL_FLASH_CLEAR_FLAG(FLASH_FLAG_ALL_ERRORS_BANK2);
+    ok=program_tool(slot,&record)==HAL_OK;
+    (void)HAL_FLASH_Lock();
   }
   AppPersist_Unlock();
   return ok;

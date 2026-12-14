@@ -37,6 +37,7 @@ EXTERNAL = [
     ('ui/app_lcd_ui.c', 'AppLcdUi_StopReasonName'),
     ('ui/app_lcd_ui.c', 'ComplianceState'),
     ('ui/app_lcd_ui_tool.inc', 'ToolPage_Hint'),
+    ('ui/app_lcd_ui_tool.inc', 'ToolEditMessage'),
     ('ui/app_lcd_ui.c', 'AppLcdUi_NetSave'),
     ('ui/app_lcd_ui.c', 'AppLcdUi_NetAction'),
     ('ui/app_lcd_ui_small.inc', 'SmallUi_StateName'),

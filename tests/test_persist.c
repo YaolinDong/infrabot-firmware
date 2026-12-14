@@ -117,24 +117,43 @@ int main(void)
   memcpy(before, mock_flash, sizeof(before));
   assert(!AppPersist_SaveLanguage(APP_UI_LANGUAGES) && !memcmp(mock_flash, before, sizeof(before)));
 
-  ArmToolProfile a = {.mass_kg = .4f, .tcp_m = {.1f,0,0}}, loaded;
-  assert(!AppPersist_LoadTool(&loaded));
-  assert(AppPersist_SaveTool(&a) && AppPersist_LoadTool(&loaded) && !memcmp(&a,&loaded,sizeof(a)));
-  a.mass_kg = .65f;
-  mock_flash_fail_after = mock_flash_programs + 1; /* torn append */
-  assert(!AppPersist_SaveTool(&a) && AppPersist_LoadTool(&loaded) && loaded.mass_kg == .4f);
-  mock_flash_fail_after = UINT32_MAX;
-  assert(AppPersist_SaveTool(&a) && AppPersist_LoadTool(&loaded) && loaded.mass_kg == .65f);
-  assert(AppPersist_SaveControlProfile() && AppPersist_LoadTool(&loaded) && loaded.mass_kg == .65f);
-  /* No tool operation may erase zero/profile data, even at exhaustion. */
-  for (unsigned i=1; i<TOOL_RECORD_COUNT; ++i)
+  ArmToolLibrary lib;
+  assert(!AppPersist_LoadTools(&lib) && lib.count==0 && lib.active==TOOL_FLANGE_ID);
+  ToolRecord legacy={.version_magic=TOOL_RECORD_V1,.legacy={.mass=.3854f,.tcp={.1445f,-.0092f,-.0111f}}};
+  legacy.crc32=AppPersist_Crc32((const uint8_t *)&legacy,60);
+  memcpy(mock_flash+DM_PERSIST_SPAN,&legacy,64);
+  assert(AppPersist_LoadTools(&lib) && lib.active==0 && lib.applied.profile.mass_kg==.3854f);
+  ToolRecord v2={.version_magic=TOOL_RECORD_V2,.item={.id=1,.active=1,.name="Probe",
+                        .profile={.mass_kg=.25f,.rpy_rad={.2f,-.1f,1.f}}}};
+  v2.crc32=AppPersist_Crc32((const uint8_t *)&v2,60);
+  memcpy(mock_flash+DM_PERSIST_SPAN+64,&v2,64);
+  assert(AppPersist_LoadTools(&lib) && lib.count==2 && lib.active==1 && lib.applied.profile.rpy_rad[2]==1.f);
+  ArmNamedTool old=lib.applied, edited=lib.applied;
+  strcpy(edited.name,"Probe2");edited.revision++;edited.profile.mass_kg=.51f;
+  mock_flash_fail_after=mock_flash_programs+1;
+  assert(!AppPersist_WriteTool(APP_TOOL_STORE,1,&edited));
+  assert(AppPersist_LoadTools(&lib) && !memcmp(&lib.applied,&old,sizeof(old)) && lib.tools[1].revision==1);
+  mock_flash_fail_after=UINT32_MAX;
+  assert(AppPersist_WriteTool(APP_TOOL_STORE,1,&edited));
+  assert(AppPersist_LoadTools(&lib) && !memcmp(&lib.applied,&old,sizeof(old)) &&
+         !memcmp(&lib.tools[1],&edited,sizeof(edited)));
+  assert(!AppPersist_WriteTool(APP_TOOL_DELETE,1,&edited));
+  assert(!AppPersist_WriteTool(APP_TOOL_STORE,2,&edited));
+  assert(AppPersist_SaveControlProfile() && AppPersist_LoadTools(&lib));
+  assert(!memcmp(&lib.applied,&old,sizeof(old)) && lib.tools[1].profile.mass_kg==.51f);
+  assert(AppPersist_WriteTool(APP_TOOL_ACTIVATE,1,&edited));
+  assert(AppPersist_LoadTools(&lib) && !memcmp(&lib.applied,&edited,sizeof(edited)));
+  const ArmNamedTool bare={.name="Flange"};
+  assert(AppPersist_WriteTool(APP_TOOL_ACTIVATE,TOOL_FLANGE_ID,&bare));
+  assert(AppPersist_WriteTool(APP_TOOL_DELETE,0,&lib.tools[0]));
+  assert(AppPersist_SaveControlProfile() && AppPersist_LoadTools(&lib));
+  assert(lib.count==2 && !lib.tools[0].name[0] && lib.active==TOOL_FLANGE_ID && !lib.applied.profile.mass_kg);
+  /* The tool journal never erases calibration data at exhaustion. */
+  for (unsigned i=2; i<TOOL_RECORD_COUNT; ++i)
     memcpy(mock_flash+DM_PERSIST_SPAN+i*sizeof(ToolRecord),mock_flash+DM_PERSIST_SPAN,sizeof(ToolRecord));
-  a.mass_kg += .1f;
-  const unsigned full_erases = mock_flash_erases;
-  assert(!AppPersist_SaveTool(&a) && mock_flash_erases == full_erases);
-  assert(AppPersist_LoadTool(&loaded) && loaded.mass_kg == .65f);
-  assert(AppPersist_SaveControlProfile() && AppPersist_SaveTool(&a));
-  assert(AppPersist_LoadTool(&loaded) && !memcmp(&a,&loaded,sizeof(a)));
+  const unsigned full_erases=mock_flash_erases;
+  assert(!AppPersist_WriteTool(APP_TOOL_ACTIVATE,1,&edited) && mock_flash_erases==full_erases);
+  assert(AppPersist_SaveControlProfile() && AppPersist_WriteTool(APP_TOOL_ACTIVATE,1,&edited));
   assert(AppPersist_LoadLanguage(&language) && AppPersist_LoadNetwork(&net));
   /* A corrupted UI record reads as absent and does not disturb the others. */
   mock_flash[256U + 32U + 6U] ^= 1U;

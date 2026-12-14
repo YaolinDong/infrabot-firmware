@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- **Tool calibration, simplified.** Payload identification is one button: from a still IDLE hold the MCU turns J5–J7 through 10 wrist poses (J1–J4 stay), samples each, returns and fits mass and centre of mass. An optional unloaded run from the same pose gives a paired fit for light tools. The hand-guided pose list and the separate unloaded-pairing page are gone from the main flow.
+- The routine runs as an MCU-local NRT joint session with the gravity model's torque at each commanded pose. PC moves are refused while it runs, and a PC mode switch cannot end it between moves. STOP, a drive fault or a lost LCD feed (0.5 s) make the usual controlled stop; the arm is never disabled.
+- TCP points record with one tap from hand-guiding: the arm holds, samples once still, and hand-guides again for the next point. Four points by default.
+- A tool takes effect at once while J1–J7 hold still in IDLE, or while disabled; "Save and use" replaces the separate save and activate steps. Library changes reach flash when every drive is disabled, because a write to bank 2 would stall the image running from it. Before, every tool save needed the arm supported and all drives disabled.
+
 ## 0.2.0 — 2026-11-26
 
 - Parameter service (protocol 1.1, capability `INFRABOT_CAP_PARAMETERS`): DMPR and DMPA on the command port list, read and write the gravity, impedance and admittance parameters by id, with name, unit, range, default and slew rate. Writes use the touchscreen limits and slew and live in RAM.

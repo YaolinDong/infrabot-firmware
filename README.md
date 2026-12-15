@@ -12,17 +12,17 @@ STM32H743 firmware for the InfraBot H7C seven-axis arm, with a 1 kHz motor loop,
 - Seven Damiao CAN FD joints and an optional J8 gripper. Kinematics and gravity compensation use the H7C bare-arm model. [Robot description](https://github.com/YaolinDong/infrabot-description)
 - Joint and Cartesian RT/NRT commands, local inverse kinematics, gravity compensation, impedance and admittance control. The LCD shows drive status, network configuration and a 3D arm view. Signed A/B updates support trial boot and rollback.
 
-## Tool calibration in [v0.3.0](https://github.com/YaolinDong/infrabot-firmware/releases/tag/v0.3.0)
+## Tool profiles and calibration in [v0.3.1](https://github.com/YaolinDong/infrabot-firmware/releases/tag/v0.3.1)
 
 Open **Settings → Tools** on the 4.3-inch panel or **SETTINGS** on the 5-inch panel. Save up to eight named tools, estimate mass and center of mass, and teach the tool center point (TCP) using 4–9 poses. You can calibrate orientation separately and preview the TCP axes and center of mass in 3D. The firmware keeps the H7C bare-arm model and applies the selected tool at runtime.
 
-**Tapping “Start identification” moves the arm automatically.** Check clearance for the entire path, including the folded zero pose. Read the [calibration guide](docs/lcd.md#工具负载辨识与-tcp-标定) before starting. The [signed update](https://github.com/YaolinDong/infrabot-firmware/releases/download/v0.3.0/infrabot_firmware.ifw) uses protocol 1.1.
+**Tapping “Start identification” moves the arm automatically.** Check clearance for the entire path, including the folded zero pose. Read the [calibration guide](docs/lcd.md#工具负载辨识与-tcp-标定) before starting. The [signed update](https://github.com/YaolinDong/infrabot-firmware/releases/download/v0.3.1/infrabot_firmware.ifw) uses protocol 1.2.
 
 ## PC Cartesian control
 
 **Check your firmware and SDK before switching modes.** With released firmware v0.3.0 and SDK 0.2.1, a nonzero TCP can make a Cartesian hold command move the tool. Avoid PC Cartesian modes with this combination. SDK 0.2.2 refuses PC Cartesian entry on v0.3.0 because that firmware cannot report the selected TCP.
 
-Pair the v0.3.1 development build with SDK 0.2.2 for [tool queries and Cartesian frame checks](docs/protocol.md#工具快照与笛卡尔模式切换). Use the [controller screen](docs/lcd.md) for payload identification and TCP calibration. The [SDK tool library](docs/protocol.md#工具管理) reads, edits and switches profiles.
+Pair firmware v0.3.1 with [SDK v0.2.2](https://github.com/YaolinDong/infrabot-sdk/releases/tag/v0.2.2) for [tool queries and Cartesian frame checks](docs/protocol.md#工具快照与笛卡尔模式切换). Use the [controller screen](docs/lcd.md) for payload identification and TCP calibration. The [SDK tool library](docs/protocol.md#工具管理) reads, edits and switches profiles.
 
 ## Quick start
 

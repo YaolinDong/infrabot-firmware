@@ -1,9 +1,8 @@
 # Changelog
 
-## 0.3.1 — Unreleased
+## 0.3.1 — 2026-12-16
 
 - Local payload identification keeps the same approach target after a transient speed excursion. It waits up to one second for a new 300 ms dwell. The MCU log records the failed phase, cause and joint when available.
-
 - Protocol 1.2 adds a read-only tool snapshot for SDK 0.2.2. It reports the applied revision separately from the eight saved profiles, with library flash status. LCD drafts stay local.
 - SDK clients can read, edit and activate saved tool profiles. The network service rejects retired operations 5–7. Start payload identification and TCP teaching on the controller screen.
 - RT and NRT Cartesian mode entry checks the TCP transform read by the PC. A changed frame or an old client using a nonzero TCP is rejected before the mode switch. Fixed-flange requests, joint commands and onboard compliance modes keep their existing wire formats.

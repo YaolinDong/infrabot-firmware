@@ -12,17 +12,17 @@
 - J1–J7 使用达妙 CAN FD 电机，可选 J8 夹爪。运动学和重力补偿使用 H7C 裸臂模型。[机械臂模型](https://github.com/YaolinDong/infrabot-description)
 - 支持关节与笛卡尔 RT/NRT 模式、MCU 逆解、重力补偿、阻抗和导纳。屏幕可查看状态、设置网络和显示三维模型。A/B 分区支持签名升级、试启动与回滚。
 
-## [v0.3.0](https://github.com/YaolinDong/infrabot-firmware/releases/tag/v0.3.0) 工具标定
+## [v0.3.1](https://github.com/YaolinDong/infrabot-firmware/releases/tag/v0.3.1) 工具管理与标定
 
 4.3 寸屏进入**设置 → 工具**，5 寸屏进入 **SETTINGS**。可保存最多 8 个命名工具，自动辨识质量和质心，用 4～9 个姿态标定工具中心点（TCP），也可单独标定方向。三维视图可预览 TCP 坐标轴和质心。固件保留 H7C 裸臂模型，运行时应用所选工具的参数。
 
-**点击“开始辨识”后整臂会自动运动。** 请先阅读[标定步骤](docs/lcd.md#工具负载辨识与-tcp-标定)，确认整条路径及折叠零位有足够空间。[签名升级包](https://github.com/YaolinDong/infrabot-firmware/releases/download/v0.3.0/infrabot_firmware.ifw)继续使用协议 1.1。
+**点击“开始辨识”后整臂会自动运动。** 请先阅读[标定步骤](docs/lcd.md#工具负载辨识与-tcp-标定)，确认整条路径及折叠零位有足够空间。[签名升级包](https://github.com/YaolinDong/infrabot-firmware/releases/download/v0.3.1/infrabot_firmware.ifw)使用协议 1.2。
 
 ## PC 笛卡尔控制
 
 **切换模式前请核对固件与 SDK 版本。** 已发布的 v0.3.0 搭配 SDK 0.2.1 时，非零 TCP 可能让笛卡尔保持指令引发意外运动，请避免在该组合下使用 PC 笛卡尔模式。v0.3.0 不能回读生效 TCP，SDK 0.2.2 会拒绝在该版本上进入 PC 笛卡尔模式。
 
-v0.3.1 开发版与 SDK 0.2.2 配套使用。请在[控制板屏幕](docs/lcd.md)上完成负载辨识、TCP 位置和方向标定。SDK 可[管理和切换工具](docs/protocol.md#工具管理)，并在进入 PC 笛卡尔模式前[核对坐标系](docs/protocol.md#工具快照与笛卡尔模式切换)。
+固件 v0.3.1 与 [SDK v0.2.2](https://github.com/YaolinDong/infrabot-sdk/releases/tag/v0.2.2) 配套使用。请在[控制板屏幕](docs/lcd.md)上完成负载辨识、TCP 位置和方向标定。SDK 可[管理和切换工具](docs/protocol.md#工具管理)，并在进入 PC 笛卡尔模式前[核对坐标系](docs/protocol.md#工具快照与笛卡尔模式切换)。
 
 ## 快速开始
 

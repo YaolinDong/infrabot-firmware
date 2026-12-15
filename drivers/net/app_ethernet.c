@@ -7,6 +7,9 @@
 #include "app_info.h"
 #include "app_param.h"
 #include "app_diag.h"
+#include "app_tool_info.h"
+#include "app_tool_service.h"
+#include "control_stats.h"
 #ifdef FW_NETBOOT_APP
 #include "update.h"
 #endif
@@ -83,9 +86,13 @@ static uint8_t AppEthernet_ControlOwnerAllowed(const ip_addr_t *addr,
                            eth_udp_command.control_mode == DM_ETH_CONTROL_IDLE;
   if (safety_command)
   {
+    AppToolService_Abort();
     if (command == DM_ETH_CMD_DISABLE) control_owner_valid = 0U;
     return 1U;
   }
+  /* An invalid tool request must never interrupt an existing PC stream. */
+  if (AppToolService_Busy() && command!=DM_ETH_CMD_HOLD_HEARTBEAT &&
+      (eth_udp_command.control_mode==DM_ETH_CONTROL_IDLE || AppMotion_LocalOwned())) return 0U;
   if (!control_owner_valid || arm_idle ||
       (now - control_owner_last_tick) > (DM_ETH_COMMAND_TIMEOUT_MS * 5U))
   {
@@ -161,6 +168,44 @@ static uint8_t AppEthernet_ParamWriteAllowed(const ip_addr_t *addr, uint16_t por
   return (control_owner_ip == ip && control_owner_port == port) ? 1U : 0U;
 }
 
+static uint8_t AppEthernet_TryToolCommand(struct pbuf *p,const ip_addr_t *addr,uint16_t port)
+{
+  InfrabotToolCommand request;
+  if (!addr || p->tot_len!=sizeof(request) ||
+      pbuf_copy_partial(p,&request,sizeof(request),0)!=sizeof(request)) return 0;
+  InfrabotToolResult reply;
+  const uint32_t ip=ip4_addr_get_u32(ip_2_ip4(addr));
+  const int available=dm_control_stats.task_started && AppToolService_Online() &&
+      eth_udp_command.control_mode==DM_ETH_CONTROL_IDLE;
+  const uint16_t length=AppToolService_Handle(&request,ip,port,
+      available && AppEthernet_ParamWriteAllowed(addr,port),&reply);
+  if (!length) return 0;
+  struct pbuf *out=pbuf_alloc(PBUF_TRANSPORT,length,PBUF_RAM);
+  if (out) {
+    if (pbuf_take(out,&reply,length)==ERR_OK) (void)udp_sendto(command_pcb,out,addr,port);
+    pbuf_free(out);
+  }
+  return 1;
+}
+
+static uint8_t AppEthernet_TryTool(struct pbuf *p, const ip_addr_t *addr, uint16_t port)
+{
+  InfrabotToolRequest request;
+  if (p->tot_len != sizeof(request) ||
+      pbuf_copy_partial(p, &request, sizeof(request), 0U) != sizeof(request)) return 0U;
+  InfrabotToolReply reply;
+  const uint16_t length = AppToolInfo_Reply(&request, &reply);
+  if (!length) return 0U;
+  if (addr && command_pcb) {
+    struct pbuf *out = pbuf_alloc(PBUF_TRANSPORT, length, PBUF_RAM);
+    if (out) {
+      if (pbuf_take(out, &reply, length) == ERR_OK) (void)udp_sendto(command_pcb, out, addr, port);
+      pbuf_free(out);
+    }
+  }
+  return 1U;
+}
+
 /* Diagnostic snapshot: one DMDR in, one DMDA out from the command port.
  * Read-only and open to any PC; it never touches control ownership. */
 static uint8_t AppEthernet_TryDiag(struct pbuf *p, const ip_addr_t *addr, uint16_t port)
@@ -221,7 +266,8 @@ static uint8_t AppEthernet_TryParam(struct pbuf *p, const ip_addr_t *addr, uint1
   if (p->tot_len != sizeof(request) ||
       pbuf_copy_partial(p, &request, sizeof(request), 0U) != sizeof(request)) return 0U;
   InfrabotParamReply reply;
-  const uint8_t may_write = (addr != NULL && AppEthernet_ParamWriteAllowed(addr, port)) ? 1U : 0U;
+  const uint8_t may_write = (addr != NULL && !AppToolService_Busy() &&
+                             AppEthernet_ParamWriteAllowed(addr, port)) ? 1U : 0U;
   const uint16_t length = AppParam_Handle(&request, may_write, &reply);
   if (length == 0U) return 0U;
   if (addr != NULL && command_pcb != NULL) {
@@ -869,7 +915,8 @@ static void AppEthernet_CommandReceive(void *arg, struct udp_pcb *pcb, struct pb
   if (p != NULL)
   {
     if (AppEthernet_TryInfo(p, addr, port) || AppEthernet_TryParam(p, addr, port) ||
-        AppEthernet_TryDiag(p, addr, port))
+        AppEthernet_TryToolCommand(p, addr, port) ||
+        AppEthernet_TryTool(p, addr, port) || AppEthernet_TryDiag(p, addr, port))
     {
       pbuf_free(p);
       return;

@@ -5,13 +5,8 @@
 
 #include "FreeRTOS.h"
 
-/* RGB LCD user interface: a navigation bar over two pages.  STATUS shows
- * controller status, control/CAN/Ethernet rates, the latched controlled stop,
- * one row per joint and the TCP pose.  NETWORK shows the address in use and
- * edits/saves a new static IP (only with every drive disabled).  Nothing on
- * the screen commands arm motion. */
-
-/* Lowest-priority display task; does nothing when AppLcd_Init() failed. */
+/* Low-priority owner of the tool library and calibration solver. Runs
+ * without display or touch I/O when the panel is disabled or unavailable. */
 BaseType_t AppLcdUi_CreateTask(void);
 
 #endif /* APP_LCD_UI_H */

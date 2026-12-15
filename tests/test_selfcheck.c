@@ -19,7 +19,10 @@ uint32_t HAL_GetTick(void) { return tick; }
 uint8_t AppTasks_Enabling(void) { return 0U; }
 uint8_t AppControlMode_Profile(void) { return eth_udp_command.motor_mode[0]; }
 uint8_t AppControlMode_ProfileReady(void) { return dm_motor_runtime.profile_ready; }
-uint8_t AppControlMode_Switch(uint8_t mode) { (void)mode; return 0U; }
+static uint32_t frame_key;
+static unsigned mode_switches;
+uint32_t AppTool_FrameKey(void) { return frame_key; }
+uint8_t AppControlMode_Switch(uint8_t mode) { (void)mode; ++mode_switches; return 0U; }
 uint8_t AppGripper_Command(float position, float speed, float force)
 { (void)position; (void)speed; (void)force; return 0U; }
 uint8_t AppPersist_SaveZero(void) { return 1U; }
@@ -79,7 +82,7 @@ void AppEthernet_QueueMaintenanceResult(uint32_t sequence, uint8_t command, uint
                                         uint32_t value)
 {
   (void)motor_index; (void)value_type; (void)register_id;
-  assert(command == DM_ETH_CMD_SET_ARM_MODE);
+  assert(command == DM_ETH_CMD_SET_ARM_MODE || command == DM_ETH_CMD_SET_CONTROL_MODE);
   replies++;
   reply_status = status;
   reply_value = value;
@@ -172,8 +175,39 @@ static InfrabotSafetyStatus report(void)
   return s;
 }
 
+static void check_frame(uint8_t mode, uint8_t marker, uint32_t key, uint8_t result)
+{
+  eth_maintenance.command=DM_ETH_CMD_SET_CONTROL_MODE;
+  eth_maintenance.motor_index=DM_ETH_MOTOR_ALL;
+  eth_maintenance.mode=mode;
+  eth_maintenance.register_id=marker;
+  eth_maintenance.value=key;
+  eth_maintenance.pending=1;
+  const unsigned before=mode_switches;
+  replies=0;
+  control_tick();
+  assert(replies==1 && reply_status==result);
+  assert(mode_switches==before+(result==INFRABOT_REPLY_OK));
+}
+
 int main(void)
 {
+  reset();
+  const uint8_t modes[]={DM_ETH_CONTROL_RT_CARTESIAN,DM_ETH_CONTROL_NRT_CARTESIAN};
+  for (unsigned i=0;i<2;i++) {
+    frame_key=0;
+    check_frame(modes[i],0,0,INFRABOT_REPLY_OK);
+    check_frame(modes[i],INFRABOT_TOOL_GUARD,41,INFRABOT_REPLY_TOOL_MISMATCH);
+    frame_key=42;
+    check_frame(modes[i],0,0,INFRABOT_REPLY_TOOL_MISMATCH);
+    check_frame(modes[i],0,42,INFRABOT_REPLY_TOOL_MISMATCH);
+    check_frame(modes[i],INFRABOT_TOOL_GUARD,41,INFRABOT_REPLY_TOOL_MISMATCH);
+    check_frame(modes[i],INFRABOT_TOOL_GUARD,42,INFRABOT_REPLY_OK);
+    check_frame(DM_ETH_CONTROL_RT_JOINT,0,0,INFRABOT_REPLY_OK);
+  }
+  frame_key=0;
+  eth_maintenance.register_id=0;
+  eth_maintenance.value=0;
   /* Cold LCD setup uses the identical self-check, with no fake DMAR sent
    * to a PC and no dependency on a gripper being present. */
   reset(); replies=0; connected[7]=0; dm_motors[7].feedback_count=0;

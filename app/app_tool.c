@@ -9,6 +9,7 @@
 #include "app_state.h"
 #include "arm_gravity.h"
 #include "infrabot_ik_mcu.h"
+#include "infrabot/protocol.h"
 #include "dm_runtime.h"
 #include "eth_state.h"
 #include "platform.h"
@@ -35,6 +36,7 @@ static unsigned editing=TOOL_FLANGE_ID;
 enum WindowUse { RECORD_POINT, CHECK_TCP, AUTO_POINT };
 
 static ArmToolLibrary library=ARM_TOOL_LIBRARY_DEFAULT;
+static volatile uint32_t frame_key;
 /* Contiguous slices in (tool, kind) order. Variable length payload runs
  * share AXI RAM; sample insertion/removal happens only on the LCD task. */
 static ToolSample points[TOOL_SAMPLE_CAPACITY] __attribute__((section(".lcd_ram")));
@@ -93,6 +95,8 @@ static const float home[7]={0};
 static struct {
   ToolAutoPhase phase;
   uint8_t pose, attempts;
+  uint8_t approach_issue, approach_joint;
+  uint32_t wait_started, last_fast;
   float approach_q[7]; /* measured position at the start of the final leg */
   ToolSample increasing; /* private until the second approach succeeds */
   uint32_t request, motion_id, since, retry_at;
@@ -102,12 +106,22 @@ static void auto_tick(void);
 void AppTool_Load(void)
 {
   AppPersist_LoadTools(&library);
-  queued=0;
+  queued=flush_failed=flush_tried=0;
   ToolProfile_Apply(&library.applied.profile);
+  frame_key=infrabot_tool_frame_key(library.applied.profile.tcp_m,library.applied.profile.rpy_rad);
   (void)AppTool_Edit(library.active);
 }
 
 const ArmToolLibrary *AppTool_Library(void) { return &library; }
+uint32_t AppTool_FrameKey(void) { return frame_key; }
+void AppTool_Snapshot(ArmToolLibrary *out, uint8_t *pending, uint8_t *failed)
+{
+  platform_enter_critical();
+  *out=library;
+  *pending=queued!=0;
+  *failed=queued!=0 && flush_failed;
+  platform_exit_critical();
+}
 const ArmToolProfile *AppTool_Active(void) { return &library.applied.profile; }
 const AppToolStatus *AppTool_Status(ToolCalibrationKind k) { return status(k); }
 const ToolSample *AppTool_Sample(ToolCalibrationKind k, unsigned i)
@@ -147,7 +161,7 @@ const ArmNamedTool *AppTool_Entry(unsigned id)
 const ArmNamedTool *AppTool_Draft(void) { return AppTool_Entry(editing); }
 int AppTool_IsDirty(void)
 {
-  return editing!=TOOL_FLANGE_ID && memcmp(AppTool_Draft(),&library.tools[editing],sizeof(ArmNamedTool));
+  return editing<TOOL_LIBRARY_SIZE && memcmp(AppTool_Draft(),&library.tools[editing],sizeof(ArmNamedTool));
 }
 AppToolEdit AppTool_Edit(unsigned id)
 {
@@ -222,14 +236,18 @@ int AppTool_Flush(void)
   flush_failed=queued!=0;
   return !queued;
 }
-/* Queued last: a write fails only if the flash does (it stays queued). */
-static AppToolEdit queue_write(AppToolWrite op,unsigned id,const ArmNamedTool *tool)
+/* Enqueue in the same critical section as the RAM update. Never write
+ * flash or compute the wire CRC while interrupts are masked. */
+static void queue_write(AppToolWrite op,unsigned id,const ArmNamedTool *tool)
 {
   queue[queued].op=op;
   queue[queued].id=id;
   queue[queued].tool=*tool;
   ++queued;
   flush_tried=flush_failed=0;
+}
+static AppToolEdit flush_edit(void)
+{
   (void)AppTool_Flush();
   return flush_failed ? TOOL_EDIT_FLASH : TOOL_EDIT_OK;
 }
@@ -245,15 +263,18 @@ static AppToolEdit activate(unsigned id,const ArmNamedTool *entry)
 {
   if (library.active==id && !memcmp(&library.applied,entry,sizeof(*entry))) return TOOL_EDIT_OK;
   if (queued==TOOL_WRITE_QUEUE) return TOOL_EDIT_UNSAVED;
+  const uint32_t key=infrabot_tool_frame_key(entry->profile.tcp_m,entry->profile.rpy_rad);
   platform_enter_critical();
   const int unused=profile_unused();
   if (unused) {
     library.active=id;
     library.applied=*entry;
     ToolProfile_Apply(&entry->profile);
+    frame_key=key;
+    queue_write(APP_TOOL_ACTIVATE,id,entry);
   }
   platform_exit_critical();
-  return unused ? queue_write(APP_TOOL_ACTIVATE,id,entry) : TOOL_EDIT_BUSY;
+  return unused ? flush_edit() : TOOL_EDIT_BUSY;
 }
 AppToolEdit AppTool_Use(unsigned id)
 {
@@ -265,16 +286,19 @@ AppToolEdit AppTool_Use(unsigned id)
 }
 AppToolEdit AppTool_Store(void)
 {
-  if (editing==TOOL_FLANGE_ID) return TOOL_EDIT_NAME;
+  if (editing>=TOOL_LIBRARY_SIZE) return TOOL_EDIT_NAME;
   if (!AppTool_IsDirty()) return TOOL_EDIT_OK;
   if (queued==TOOL_WRITE_QUEUE) return TOOL_EDIT_UNSAVED;
   ArmNamedTool next=*AppTool_Draft();
   next.revision=library.tools[editing].revision+1;
   if (!next.revision) next.revision=1;
+  platform_enter_critical();
   library.tools[editing]=next;
   sessions[editing].draft=next;
   if (library.count<=editing) library.count=editing+1;
-  return queue_write(APP_TOOL_STORE,editing,&next);
+  queue_write(APP_TOOL_STORE,editing,&next);
+  platform_exit_critical();
+  return flush_edit();
 }
 AppToolEdit AppTool_Name(const char *name,int create)
 {
@@ -311,25 +335,68 @@ static void forget_session(void)
 }
 AppToolEdit AppTool_Discard(void)
 {
-  if (editing==TOOL_FLANGE_ID) return TOOL_EDIT_NAME;
+  if (editing>=TOOL_LIBRARY_SIZE) return TOOL_EDIT_NAME;
   unsigned id=editing;
   forget_session();
   return AppTool_Edit(library.tools[id].name[0]?id:TOOL_FLANGE_ID);
 }
 AppToolEdit AppTool_Remove(void)
 {
-  if (editing==TOOL_FLANGE_ID || editing==library.active) return TOOL_EDIT_BUSY;
+  if (editing>=TOOL_LIBRARY_SIZE || editing==library.active) return TOOL_EDIT_BUSY;
   AppToolEdit code=TOOL_EDIT_OK;
   if (library.tools[editing].name[0]) {
     if (queued==TOOL_WRITE_QUEUE) return TOOL_EDIT_UNSAVED;
     const ArmNamedTool old=library.tools[editing];
+    platform_enter_critical();
     memset(&library.tools[editing],0,sizeof(ArmNamedTool));
-    code=queue_write(APP_TOOL_DELETE,editing,&old);
+    queue_write(APP_TOOL_DELETE,editing,&old);
+    platform_exit_critical();
+    code=flush_edit();
   }
   forget_session();
   (void)AppTool_Edit(TOOL_FLANGE_ID);
   return code;
 }
+/* Do not silently replace a local draft, even if its page has been closed. */
+int AppTool_RemoteConflict(unsigned id)
+{
+  if (id>=TOOL_LIBRARY_SIZE) return 0;
+  const Session *s=&sessions[id];
+  if (s->draft.name[0] && memcmp(&s->draft,&library.tools[id],sizeof(s->draft))) return 1;
+  for (unsigned k=0;k<TOOL_KIND_COUNT;++k)
+    if (s->status[k].preview && s->status[k].state!=TOOL_DRAFT_READY) return 1;
+  return 0;
+}
+
+/* id == TOOL_LIBRARY_SIZE creates a new tool. A NULL profile removes a
+ * saved tool. Check capacity and geometry before touching the local draft.
+ * Restore the editor selection even on a duplicate name or flash fault. */
+AppToolEdit AppTool_RemoteWrite(unsigned *id,const char *name,const ArmToolProfile *profile)
+{
+  const unsigned before=editing;
+  const int create=*id==TOOL_LIBRARY_SIZE;
+  if (*id>TOOL_LIBRARY_SIZE || run.phase || AppTool_RemoteConflict(*id)) return TOOL_EDIT_BUSY;
+  if (queued==TOOL_WRITE_QUEUE) return TOOL_EDIT_UNSAVED;
+  if (profile && !ToolProfile_Valid(profile)) return TOOL_EDIT_NAME;
+  if (!create && !library.tools[*id].name[0]) return TOOL_EDIT_NAME;
+  AppToolEdit result;
+  if (create) {
+    if (!profile) return TOOL_EDIT_NAME;
+    result=AppTool_Name(name,1);
+  } else {
+    result=AppTool_Edit(*id);
+    if (result==TOOL_EDIT_OK)
+      result=profile ? AppTool_Name(name,0) : AppTool_Remove();
+  }
+  if (profile && result==TOOL_EDIT_OK) {
+    *id=editing;
+    (void)AppTool_Manual(profile);
+    result=AppTool_Store();
+  }
+  editing=AppTool_Entry(before)?before:TOOL_FLANGE_ID;
+  return result;
+}
+
 /* ---- Samples ----------------------------------------------------------- */
 
 static void invalidate(ToolCalibrationKind k)
@@ -544,6 +611,17 @@ void AppTool_CheckTcp(void)
   if (status(TOOL_TCP)->preview && status(TOOL_TCP)->quality.valid)
     start_record(TOOL_TCP,CHECK_TCP,0,0);
 }
+static int distinct_pose(const float first[7],const float second[7])
+{
+  ArmIkPose a,b;
+  const float zero[3]={0};
+  ArmIk_ToolPose(first,zero,zero,&a,NULL,NULL);
+  ArmIk_ToolPose(second,zero,zero,&b,NULL,NULL);
+  float trace=0;
+  for (unsigned m=0;m<3;++m) for (unsigned n=0;n<3;++n) trace+=a.rotation[m][n]*b.rotation[m][n];
+  return trace<=2.99878f;
+}
+
 void AppTool_SampleTick(ToolCalibrationKind k)
 {
   auto_tick();
@@ -557,17 +635,13 @@ void AppTool_SampleTick(ToolCalibrationKind k)
   if (!step) return;
   const unsigned start=start_of(k),pos=start+window.index;
   if (k==TOOL_TCP) {
-    ArmIkPose a,b;
-    const float zero[3]={0};
-    ArmIk_ToolPose(pose.q,zero,zero,&a,NULL,NULL);
     for(unsigned i=0;i<s->poses;++i) {
       if(window.use==RECORD_POINT && window.index==i) continue;
-      ArmIk_ToolPose(points[start+i].q,zero,zero,&b,NULL,NULL);
-      float trace=0;
-      for(unsigned m=0;m<3;++m) for(unsigned n=0;n<3;++n) trace+=a.rotation[m][n]*b.rotation[m][n];
-      if(trace>2.99878f) { finish_capture(k,TOOL_REPEAT);return; }
+      if (!distinct_pose(pose.q,points[start+i].q)) { finish_capture(k,TOOL_REPEAT);return; }
     }
     if(window.use==CHECK_TCP) {
+      ArmIkPose a;
+      const float zero[3]={0};
       ArmIk_ToolPose(pose.q,s->proposed.tcp_m,zero,&a,NULL,NULL);
       float error2=0;
       for(unsigned j=0;j<3;++j) { float e=a.position[j]-s->quality.center[j];error2+=e*e; }
@@ -706,6 +780,16 @@ static int auto_ready(void)
   platform_exit_critical();
   return ok;
 }
+int AppTool_RemoteReady(void)
+{
+  if (run.phase || AppLocalControl_SetupPending() ||
+      eth_maintenance.pending || eth_maintenance.waiting || eth_maintenance.profile_pending ||
+      AppEnable_InProgress() || AppPersist_Busy() || AppSafety_Stopping() ||
+      AppMotion_Owned() || AppGravity_Owned() ||
+      eth_udp_command.control_mode!=DM_ETH_CONTROL_IDLE) return 0;
+  for (unsigned k=0;k<TOOL_KIND_COUNT;++k) if (sampling(status(k))) return 0;
+  return drives_off() || auto_ready();
+}
 int AppTool_AutoActive(void) { return run.phase!=TOOL_AUTO_IDLE; }
 ToolAutoPhase AppTool_AutoPhase(void) { return run.phase; }
 
@@ -719,6 +803,7 @@ static int auto_move(ToolAutoPhase phase, const float target[7])
   AppLocalControl_MoveReply(&reply);
   run.request=reply.requested;
   run.phase=phase;
+  run.approach_issue=run.approach_joint=0;
   run.since=platform_now_ms();
   return 1;
 }
@@ -727,12 +812,15 @@ static int auto_move(ToolAutoPhase phase, const float target[7])
 static void auto_fail(ToolRunResult result, uint8_t detail)
 {
   AppLocalControl_EndMoves();
-  run.phase=TOOL_AUTO_IDLE;
   AppToolStatus *s=status(TOOL_PAYLOAD);
+  s->auto_failed_phase=(uint8_t)run.phase;
+  run.phase=TOOL_AUTO_IDLE;
   drop_samples(TOOL_PAYLOAD);
   s->auto_result=(uint8_t)result;
   s->auto_detail=detail;
   s->state=TOOL_AUTO_STOPPED;
+  printf("PAYLOAD stopped done=%u phase=%u result=%u detail=%u joint=%u\r\n",
+         s->auto_pose,s->auto_failed_phase,s->auto_result,s->auto_detail,s->auto_joint);
 }
 static void auto_finish(void)
 {
@@ -779,26 +867,89 @@ static void auto_offset(ToolAutoPhase phase)
   auto_next(phase,q);
 }
 
-/* ARM_DONE is latched. Take a fresh snapshot at the offset so a stuck
- * joint cannot be counted as two opposite approaches just because the
- * commanded angles changed. */
-static int approach_snapshot(uint32_t now)
+/* A latched DONE does not prove the arm is still at the offset when the
+ * 30 Hz tool task wakes. Capture the actual start of each final leg.
+ * A hard fault on any joint takes priority over a brief speed excursion. */
+static uint8_t approach_snapshot(uint8_t *joint, float *speed)
 {
   const int side=run.phase==TOOL_AUTO_BELOW ? -1 : 1;
+  uint8_t issue=0;
+  *joint=0;
+  *speed=0.f;
   platform_enter_critical();
-  int ok=dm_motor_runtime.zero_valid && !AppSafety_Braking() && !AppSafety_TorqueLimitMask() &&
-         eth_udp_command.control_mode==DM_ETH_CONTROL_NRT_JOINT;
+  const uint32_t now=platform_now_ms();
+  if (!dm_motor_runtime.zero_valid || AppSafety_Braking() || AppSafety_TorqueLimitMask() ||
+      eth_udp_command.control_mode!=DM_ETH_CONTROL_NRT_JOINT) {
+    platform_exit_critical();
+    return TOOL_SETTLE_CONTROL;
+  }
   for (unsigned j=0;j<7;++j) {
     run.approach_q[j]=(dm_motors[j].position-dm_motor_runtime.zero_offset[j])*DM_MOTOR_DIRECTION(j);
-    ok=ok && dm_motor_runtime.enabled[j] && dm_motors[j].state==1 && dm_motors[j].feedback_count &&
-       (int32_t)(now-dm_motors[j].feedback_tick)<=30 && fabsf(dm_motors[j].velocity)<=.05f &&
-       fabsf(run.approach_q[j]-approach_angle(run.pose,j,side))<=.05f;
+    const float dq=fabsf(dm_motors[j].velocity);
+    if (!dm_motor_runtime.enabled[j] || dm_motors[j].state!=1)
+      issue=TOOL_SETTLE_DRIVE;
+    else if (!dm_motors[j].feedback_count || (int32_t)(now-dm_motors[j].feedback_tick)>30)
+      issue=TOOL_SETTLE_STALE;
+    else if (!isfinite(run.approach_q[j]) || !isfinite(dq) || !isfinite(dm_motors[j].torque))
+      issue=TOOL_SETTLE_INVALID;
+    else if (fabsf(run.approach_q[j]-approach_angle(run.pose,j,side))>APP_LOCAL_MOVE_POSITION_RAD)
+      issue=TOOL_SETTLE_POSITION;
+    else if (dq>APP_LOCAL_MOVE_VELOCITY_RAD_S && dq>*speed)
+      issue=TOOL_SETTLE_SPEED;
+    else continue;
+    *joint=(uint8_t)(j+1);
+    if (issue!=TOOL_SETTLE_SPEED) break;
+    *speed=dq;
   }
   platform_exit_critical();
-  return ok;
+  return issue;
 }
 
-static void auto_arrived(uint32_t now)
+/* Keep the same commanded offset, never send a second move to it. A
+ * transient speed miss must be followed by the full original dwell.
+ * The control task covers the intervals between UI observations. */
+static int approach_ready(uint32_t now,uint8_t settling_mask)
+{
+  uint8_t joint;
+  float speed;
+  const uint8_t issue=approach_snapshot(&joint,&speed);
+  if (issue && issue!=TOOL_SETTLE_SPEED) {
+    status(TOOL_PAYLOAD)->auto_joint=joint;
+    auto_fail(TOOL_RUN_UNSTEADY,issue);
+    return 0;
+  }
+  if (issue || settling_mask) {
+    if (!joint) {
+      for (unsigned i=0;i<7;++i)
+        if (settling_mask & (1U<<i)) { joint=(uint8_t)(i+1); break; }
+    }
+    if (!run.approach_issue) {
+      run.wait_started=run.last_fast=now;
+      if (issue)
+        printf("PAYLOAD wait pose=%u phase=%u joint=%u speed_mrad_s=%ld\r\n",
+               run.pose+1U,(unsigned)run.phase,joint,lroundf(speed*1000.f));
+      else
+        printf("PAYLOAD wait pose=%u phase=%u joint=%u unsettled_mask=0x%02X\r\n",
+               run.pose+1U,(unsigned)run.phase,joint,settling_mask);
+    }
+    if (issue) run.last_fast=now;
+    if (issue || joint!=run.approach_joint)
+      run.approach_issue=issue ? issue : TOOL_SETTLE_DWELL;
+    run.approach_joint=joint;
+  }
+  if (!run.approach_issue) return 1;
+  if (now-run.wait_started>=TOOL_APPROACH_RESAMPLE_MS) {
+    status(TOOL_PAYLOAD)->auto_joint=run.approach_joint;
+    auto_fail(TOOL_RUN_UNSTEADY,run.approach_issue);
+    return 0;
+  }
+  if (issue || settling_mask || now-run.last_fast<APP_LOCAL_MOVE_DWELL_MS) return 0;
+  printf("PAYLOAD settled pose=%u phase=%u wait_ms=%lu\r\n",run.pose+1U,(unsigned)run.phase,
+         (unsigned long)(now-run.wait_started));
+  return 1;
+}
+
+static void auto_arrived(uint32_t now,uint8_t settling_mask)
 {
   switch (run.phase) {
     case TOOL_AUTO_APPROACH:
@@ -806,7 +957,7 @@ static void auto_arrived(uint32_t now)
       return;
     case TOOL_AUTO_BELOW:
     case TOOL_AUTO_ABOVE:
-      if (!approach_snapshot(now)) { auto_fail(TOOL_RUN_UNSTEADY,0); return; }
+      if (!approach_ready(now,settling_mask)) return;
       auto_next(run.phase==TOOL_AUTO_BELOW ? TOOL_AUTO_INCREASING : TOOL_AUTO_DECREASING,
                 payload_poses[run.pose]);
       return;
@@ -822,7 +973,7 @@ static void auto_arrived(uint32_t now)
   window_begin(AUTO_POINT,run.phase==TOOL_AUTO_HOLD ? 0 : run.pose,0);
 }
 
-/* The SDK log retains both raw window means, including refused pairs.
+/* The MCU log retains both raw window means, including refused pairs.
  * Emit one short integer-only line per window from the LCD task. */
 static void log_side(const ToolSample *p,int increasing)
 {
@@ -889,7 +1040,7 @@ static void auto_tick(void)
       if (now-run.since>45000U) auto_fail(TOOL_RUN_FAILED,0x40U|ARM_MOTION_TIMEOUT);
       return;
     }
-    auto_arrived(now);
+    auto_arrived(now,moving.settling_mask);
     return;
   }
   if (!moving.owned || moving.id!=run.motion_id || moving.state!=ARM_DONE) { auto_lost(&moving); return; }
@@ -899,7 +1050,7 @@ static void auto_tick(void)
   if (step<0) {
     /* A swinging tool settles within a few seconds; one that keeps moving
      * (touching something, a cable pulling) ends the run. */
-    if (++run.attempts>=12U) { auto_fail(TOOL_RUN_UNSTEADY,0); return; }
+    if (++run.attempts>=12U) { auto_fail(TOOL_RUN_UNSTEADY,TOOL_SETTLE_WINDOW); return; }
     run.retry_at=now+250U;
     window_begin(AUTO_POINT,window.index,0);
     return;
@@ -919,6 +1070,7 @@ int AppTool_AutoStart(void)
   for (unsigned k=0;k<TOOL_KIND_COUNT;++k) AppTool_CancelSample((ToolCalibrationKind)k);
   s->auto_result=TOOL_RUN_OK;
   s->auto_detail=0;
+  s->auto_failed_phase=s->auto_joint=0;
   if (!auto_ready()) {
     s->state=TOOL_AUTO_REFUSED;
     return 0;

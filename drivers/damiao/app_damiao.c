@@ -10,6 +10,7 @@
 #include "app_control_mode.h"
 #include "app_tasks.h"
 #include "app_gripper.h"
+#include "app_tool.h"
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -662,6 +663,17 @@ void AppDamiao_Process(void)
   if (op == DM_ETH_CMD_SET_CONTROL_MODE)
   {
     if (motor != DM_ETH_MOTOR_ALL) { finish(3U, eth_udp_command.control_mode); return; }
+    if (mode == DM_ETH_CONTROL_RT_CARTESIAN || mode == DM_ETH_CONTROL_NRT_CARTESIAN)
+    {
+      /* Check here, not at UDP ingress. The operator may have changed
+       * tools between the PC query and this control tick. */
+      const uint8_t guarded = rid == INFRABOT_TOOL_GUARD;
+      if ((!guarded && (rid != 0U || value != 0U)) || value != AppTool_FrameKey())
+      {
+        finish(INFRABOT_REPLY_TOOL_MISMATCH, eth_udp_command.control_mode);
+        return;
+      }
+    }
     const uint8_t result = AppControlMode_Switch(mode);
     printf("CONTROL_MODE: requested=%u actual=%u status=%u profile=%u\r\n",
            mode, eth_udp_command.control_mode, result, AppControlMode_Profile());

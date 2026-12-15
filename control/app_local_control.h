@@ -22,6 +22,9 @@ const char *AppLocalControl_Message(const AppLocalControlStatus *status);
  * (app_motion.h).  A STOP or DISABLE drops a queued request.  Returns 0 while
  * the previous request is still queued. previous_id=0 opens a new session;
  * a continuation must match the last completed move of a live session. */
+#define APP_LOCAL_MOVE_DWELL_MS 300U
+#define APP_LOCAL_MOVE_POSITION_RAD .05f
+#define APP_LOCAL_MOVE_VELOCITY_RAD_S .05f
 uint8_t AppLocalControl_RequestMove(const float target[7], float speed, uint32_t previous_id);
 /* Ends the local session: a finished one returns to a local IDLE hold, one
  * still moving makes a controlled stop. */

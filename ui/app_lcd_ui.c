@@ -13,6 +13,7 @@
 #include "app_lcd_schedule.h"
 #include "app_persist.h"
 #include "app_tool.h"
+#include "app_tool_service.h"
 #include "app_safety.h"
 #include "app_gravity.h"
 #include "app_impedance.h"
@@ -1430,6 +1431,8 @@ static void AppLcdUi_Task(void *argument)
 
 #ifdef FW_NETBOOT_APP
     if(UpdateModal(was_touched,&enter_page)) {
+      AppToolService_Abort();
+      AppToolService_Tick(1);
       if (tool_open) { AppTool_CancelSample(tool_kind); tool_redraw = 1; }
       continue;
     }
@@ -1437,6 +1440,8 @@ static void AppLcdUi_Task(void *argument)
     /* Tool library changes made while enabled reach flash at the next
      * disable, whichever page is open (no-op with nothing queued). */
     (void)AppTool_Flush();
+    /* Edits run on this task so they cannot race a local tool page. */
+    AppToolService_Tick(tool_open || tool_return_arm || ui_touch.touched);
     if (tool_open) {
       const int was_identifying=AppTool_AutoActive();
       ToolPage_Frame(was_touched);
@@ -1500,10 +1505,23 @@ static void AppLcdUi_Task(void *argument)
   }
 }
 
+static void AppToolOnly_Task(void *argument)
+{
+  (void)argument;
+  TickType_t wake=xTaskGetTickCount();
+  uint32_t fraction=0;
+  for (;;) {
+    AppLcdSchedule_Wait(&wake,&fraction,DM_LCD_FRAME_RATE_HZ);
+    (void)AppTool_Flush();
+    AppToolService_Tick(0);
+  }
+}
+
 BaseType_t AppLcdUi_CreateTask(void)
 {
   _Static_assert(DM_LCD_TOTAL_STACK_WORDS*sizeof(StackType_t)>=8192U,
                  "LCD calibration requires stack space for IK, QR and exception frames");
-  if (!AppLcd_Ready()) return pdPASS;
+  if (!DM_LCD_ENABLE || !AppLcd_Ready())
+    return xTaskCreate(AppToolOnly_Task, "tools", DM_LCD_TOTAL_STACK_WORDS, NULL, DM_LCD_TASK_PRIORITY, NULL);
   return xTaskCreate(AppLcdUi_Task, "lcd", DM_LCD_TOTAL_STACK_WORDS, NULL, DM_LCD_TASK_PRIORITY, NULL);
 }

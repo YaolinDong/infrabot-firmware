@@ -60,6 +60,8 @@ app/app_tasks.c
 app/app_tasks.h
 app/app_tool.c
 app/app_tool.h
+app/app_tool_service.c
+app/app_tool_service.h
 app/app_uart.c
 app/app_uart.h
 app/control_services.h
@@ -218,6 +220,8 @@ drivers/net/app_info.c
 drivers/net/app_info.h
 drivers/net/app_param.c
 drivers/net/app_param.h
+drivers/net/app_tool_info.c
+drivers/net/app_tool_info.h
 drivers/net/eth_state.c
 drivers/net/eth_state.h
 drivers/net/ethernetif.c
@@ -307,7 +311,9 @@ tests/test_protocol_info.c
 tests/test_safety.c
 tests/test_selfcheck.c
 tests/test_tool_calibration.c
+tests/test_tool_service.c
 tests/test_touch_probe.c
+tests/tool_fixture.h
 third_party/CMSIS/Device/ST/STM32H7xx/Include/stm32h743xx.h
 third_party/CMSIS/Device/ST/STM32H7xx/Include/stm32h7xx.h
 third_party/CMSIS/Device/ST/STM32H7xx/Include/system_stm32h7xx.h

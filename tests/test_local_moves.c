@@ -106,7 +106,7 @@ static float potential(const float q[7], const ArmToolProfile *fixture)
 
 /* Drive the LCD at 30 Hz against the real 1 kHz planner. The same physical
  * fixture must give the same result under different saved tool profiles. */
-static void payload_round_trip(unsigned slot)
+static void payload_round_trip(unsigned slot,int disturb)
 {
   const float zero[7]={0};
   const ArmToolProfile tool={.mass_kg=.62f,.com_m={.015f,-.02f,.07f}};
@@ -121,8 +121,23 @@ static void payload_round_trip(unsigned slot)
   if (slot) assert(fabsf(loaded[3]-bare[3])>1.f);
   assert(AppTool_AutoStart());
   const uint32_t start=tick;
+  uint32_t first_miss=0,last_miss=0;
+  unsigned spikes=0;
   while (AppTool_AutoActive() && tick-start<180000U) {
     advance(33);
+    /* At id 14 the planner has latched completion of the fourth lower
+     * offset. Inject two isolated velocity excursions after DONE. Each
+     * lasts just one control tick and is invisible at the next UI poll. */
+    if (disturb && moving().id==14 && moving().state==ARM_DONE &&
+        (!spikes || (spikes==1 && tick-first_miss>=200U))) {
+      assert(AppTool_AutoPhase()==TOOL_AUTO_BELOW);
+      dm_motors[6].velocity=.05128205f;
+      advance(1);
+      assert(moving().state==ARM_DONE && moving().settling_mask==0x40 && dm_motors[6].velocity==0.f);
+      if (!spikes) first_miss=tick;
+      last_miss=tick;
+      ++spikes;
+    }
     for (unsigned j=0;j<7;++j) q[j]=joint(j);
     assert(ArmGravity_BareStatic(q,bare));
     assert(!memcmp(AppTool_Active(),&saved.profile,sizeof(saved.profile)));
@@ -137,7 +152,11 @@ static void payload_round_trip(unsigned slot)
       dm_motors[j].torque=(bare[j]+(high-low)/.004f)*DM_MOTOR_DIRECTION(j);
     }
     AppTool_SampleTick(TOOL_PAYLOAD);
+    if (spikes && tick-last_miss<APP_LOCAL_MOVE_DWELL_MS)
+      assert(AppTool_AutoPhase()==TOOL_AUTO_BELOW && moving().id==14);
+    if (spikes && moving().id==15) assert(!moving().settling_mask && spikes==2);
   }
+  assert(spikes==(disturb ? 2U : 0U));
   advance(1); /* process the handover to IDLE */
   const AppToolStatus *s=AppTool_Status(TOOL_PAYLOAD);
   assert(s->state==TOOL_FIT_READY && s->poses==TOOL_AUTO_POSES);
@@ -163,8 +182,9 @@ static void payload_round_trip(unsigned slot)
 int main(void)
 {
   dm_motor_runtime.zero_valid=1;
-  payload_round_trip(0);
-  payload_round_trip(1);
+  payload_round_trip(0,0);
+  payload_round_trip(1,0);
+  payload_round_trip(1,1);
   const float start[7]={0,.7f,0,.8f,0,0,0};
   float target[7]; memcpy(target,start,sizeof(target));
   target[5]=.3f; target[6]=-.4f;

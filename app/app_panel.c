@@ -4,6 +4,7 @@
 #include "dm_runtime.h"
 #include "eth_state.h"
 #include "app_panel.h"
+#include "app_tool_service.h"
 
 #include "app_config.h"
 #include "app_enable.h"
@@ -97,6 +98,7 @@ static void AppPanel_Request(uint8_t action, const char *what)
     printf("PANEL: %s ignored, motor bring-up still running\r\n", what);
     return;
   }
+  if (action==APP_LOCAL_STOP || action==APP_LOCAL_DISABLE) AppToolService_Abort();
   AppLocalControl_Request(action);
   printf("PANEL: %s\r\n", what);
 }

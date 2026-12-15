@@ -58,7 +58,7 @@ if wanted $SELECTED || { CURRENT=test_app_gravity; wanted $SELECTED; } || { CURR
    { CURRENT=test_gravity_handover; wanted $SELECTED; } ||
    { CURRENT=test_gravity_diagnostics; wanted $SELECTED; } ||
    { CURRENT=test_gravity_governor; wanted $SELECTED; } || { CURRENT=test_tool_calibration; wanted $SELECTED; } ||
-   { CURRENT=test_local_moves; wanted $SELECTED; }; then
+   { CURRENT=test_tool_service; wanted $SELECTED; } || { CURRENT=test_local_moves; wanted $SELECTED; }; then
   ${CXX:-c++} ${CFLAGS_EXTRA:-} -std=c++17 -O2 -Wall -Wextra -Werror -fno-exceptions -fno-rtti $INCLUDES \
     -c $HOST_SRC/arm_gravity.cpp -o "$OUT/gravity.o"
 fi
@@ -106,7 +106,8 @@ run test_local_moves -DAPP_GRAVITY_REAL_TEST -Itests/mocks $INCLUDES $MOTION \
   -ffunction-sections -fdata-sections -Wl,--gc-sections $HOST_SRC/app_local_control.c \
   $HOST_SRC/app_tool.c $HOST_SRC/tool_calibration.c tests/test_local_moves.c "$OUT/gravity.o"
 run test_lcd_slider $INCLUDES tests/test_lcd_slider.c
-run test_tool_calibration -Itests/mocks $INCLUDES $HOST_SRC/app_tool.c $HOST_SRC/tool_calibration.c $HOST_SRC/infrabot_ik_mcu.c tests/test_tool_calibration.c "$OUT/gravity.o"
+run test_tool_calibration -Itests/mocks $INCLUDES $HOST_SRC/app_tool.c $HOST_SRC/app_tool_info.c $HOST_SRC/tool_calibration.c $HOST_SRC/infrabot_ik_mcu.c tests/test_tool_calibration.c "$OUT/gravity.o"
+run test_tool_service -Itests/mocks $INCLUDES $HOST_SRC/app_tool.c $HOST_SRC/app_tool_info.c $HOST_SRC/app_tool_service.c $HOST_SRC/tool_calibration.c $HOST_SRC/infrabot_ik_mcu.c tests/test_tool_service.c "$OUT/gravity.o"
 run test_persist -ffunction-sections -fdata-sections $HOST_SRC/tool_calibration.c -Wl,--gc-sections -Wno-int-to-pointer-cast -Wno-pointer-to-int-cast -Itests/mocks/persist -Itests/mocks $INCLUDES tests/test_persist.c
 run test_touch_probe -Itests/mocks/touch -Itests/mocks/lcd $INCLUDES $HOST_SRC/app_lcd_panel.c tests/test_touch_probe.c
 run test_lcd_panel $INCLUDES $HOST_SRC/app_lcd_panel.c tests/test_lcd_panel.c

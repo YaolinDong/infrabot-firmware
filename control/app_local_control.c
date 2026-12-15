@@ -209,10 +209,10 @@ static uint8_t start_move(uint32_t *id)
     return INFRABOT_REPLY_MISMATCH;
   ArmMoveCommand c = {0};
   c.timeout_ms = 60000U;
-  c.dwell_ms = 300U;
+  c.dwell_ms = APP_LOCAL_MOVE_DWELL_MS;
   /* Arrival allows the PD error of a tool the model does not know yet. */
-  c.position_tolerance = 0.05f;
-  c.velocity_tolerance = 0.05f;
+  c.position_tolerance = APP_LOCAL_MOVE_POSITION_RAD;
+  c.velocity_tolerance = APP_LOCAL_MOVE_VELOCITY_RAD_S;
   for (unsigned i = 0; i < DM_ARM_MOTOR_COUNT; ++i) {
     c.target[i] = move_target[i];
     c.velocity_max[i] = move_speed;

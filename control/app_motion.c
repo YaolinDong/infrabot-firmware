@@ -23,6 +23,8 @@ static uint8_t stop_reported;
 static uint64_t local_session;
 static uint32_t local_runs;
 static volatile uint32_t local_fed_ms;
+static uint8_t local_settling_mask;
+static uint32_t local_unsettled_ms;
 static AppMotionTorque local_torque;
 
 static uint64_t AppMotion_TimeUs(void *context)
@@ -260,6 +262,7 @@ void AppMotion_LocalStatus(AppMotionLocalStatus *out)
   out->id = out->owned ? motion.id : 0U;
   out->state = motion.state;
   out->reason = motion.reason;
+  out->settling_mask = out->owned ? local_settling_mask : 0U;
   out->max_error = motion.max_error;
   platform_exit_critical();
 }
@@ -285,6 +288,7 @@ uint8_t AppMotion_StartLocal(const ArmMoveCommand *command, AppMotionTorque torq
   if (result != ARM_OK) return result;
   if (fresh) { ++local_runs; local_session = session; owner_ip = 0U; owner_port = 0U; }
   local_torque = torque;
+  local_settling_mask = 0U;
   local_fed_ms = now;
   if (id) *id = motion.id;
   return ARM_OK;
@@ -320,6 +324,18 @@ void AppMotion_Tick(uint8_t enabling)
   /* Test the watchdog BEFORE accepting a late heartbeat: late packets must
    * not hide a communication outage or revive a failed trajectory. */
   ArmMotion_Tick(&motion, &fb, now);
+  /* The tool worker samples at 30 Hz. Observe the entire dwell at 1 kHz
+   * so a second excursion between two UI frames cannot go unnoticed.
+   * Do not unlatch DONE, change targets or affect PC motion sessions. */
+  if (local && motion.state == ARM_DONE) {
+    const uint8_t outside = ARM_MASK & ~(motion.arrived_mask & fb.fresh_mask);
+    if (outside) {
+      local_settling_mask = outside;
+      local_unsettled_ms = now;
+    } else if (local_settling_mask && now-local_unsettled_ms >= motion.command.dwell_ms) {
+      local_settling_mask = 0U;
+    }
+  }
   uint8_t result = ARM_OK, responded = 0;
   AppMotionRequest request;
   uint32_t ip = 0;

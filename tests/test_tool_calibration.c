@@ -1,138 +1,9 @@
 /* SPDX-License-Identifier: Apache-2.0 */
-#include "tool_calibration.h"
-#include "arm_gravity.h"
-#include "app_tool.h"
-#include "app_persist.h"
-#include "app_local_control.h"
-#include "app_motion.h"
-#include "app_state.h"
-#include "robot_controller.h"
-#include "infrabot_ik_mcu.h"
-#include <assert.h>
-#include <math.h>
-#include <stdio.h>
-#include <string.h>
+#include "tool_fixture.h"
 
-/* ---- Mocked controller: enable state, operator requests, a local planner
- * that puts the arm at its target, and the flash library. */
-static uint32_t clock_ms;
-static uint8_t enabled = 1, mode_status = ROBOT_STATUS_IDLE_HOLD;
-static ArmToolProfile stored;
-static uint8_t can_write=1;
-static unsigned writes, persist_busy;
-MockMotor dm_motors[8];
-uint32_t HAL_GetTick(void) { return clock_ms; }
-uint8_t RobotController_OperationalStatus(void) { return enabled ? mode_status : ROBOT_STATUS_DISABLED; }
-uint8_t AppSafety_Braking(void) { return 0; }
-uint8_t AppSafety_Stopping(void) { return 0; }
-uint8_t AppSafety_TorqueLimitMask(void) { return 0; }
-uint8_t AppEnable_InProgress(void) { return 0; }
-uint8_t AppLocalControl_SetupPending(void) { return 0; }
-uint8_t AppEnable_BeginToolChange(void) { return !enabled; }
-void AppEnable_EndToolChange(void) {}
-uint8_t AppPersist_Busy(void) { return persist_busy; }
-uint8_t AppPersist_WriteTool(AppToolWrite op,unsigned id,const ArmNamedTool *t)
-{ (void)op;(void)id;assert(!enabled);if (!can_write) return 0;stored=t->profile;++writes;return 1; }
-uint8_t AppPersist_LoadTools(ArmToolLibrary *lib) { *lib=(ArmToolLibrary)ARM_TOOL_LIBRARY_DEFAULT;return 0; }
-
-static unsigned local_requests[APP_LOCAL_ACTIONS];
-void AppLocalControl_Request(uint8_t action) { ++local_requests[action]; }
-
-/* The arm: joint angles, and the true tool the drives' torques carry. */
-static float arm_q[7];
-static ArmToolProfile true_tool;
-static float torque_bias[7];
-static int simulate_drag;
-static const float friction[7]={0.f,.35f,.52f,.62f,.07f,.08f,.10f};
-static float potential(const float q[7], const ArmToolProfile *tool)
-{
-  ArmIkPose f;
-  ArmIk_ToolPose(q,(float[3]){0},(float[3]){0},&f,NULL,NULL);
-  float z = f.position[2];
-  for (unsigned i=0; i<3; ++i) z += f.rotation[2][i]*tool->com_m[i];
-  return tool->mass_kg*9.80665f*z;
-}
-static void true_torque(const float q[7], float torque[7])
-{
-  float bare[7];
-  assert(ArmGravity_BareStatic(q,bare));
-  for (unsigned j=0; j<7; ++j) {
-    torque[j]=bare[j]+torque_bias[j];
-    float p[7]; memcpy(p,q,sizeof(p)); p[j]+=.002f;
-    const float high=potential(p,&true_tool);
-    p[j]-=.004f;
-    torque[j]+=(high-potential(p,&true_tool))/.004f;
-  }
-}
-static void publish_arm(void)
-{
-  float torque[7];
-  true_torque(arm_q,torque);
-  for (unsigned j=0;j<7;++j) {
-    const float sign=DM_MOTOR_DIRECTION(j);
-    dm_motor_runtime.enabled[j]=enabled;
-    dm_motors[j].state=1;
-    dm_motors[j].velocity=0;
-    dm_motors[j].position=arm_q[j]*sign;
-    dm_motors[j].torque=torque[j]*sign;
-    dm_motors[j].feedback_count++;
-    dm_motors[j].feedback_tick=clock_ms;
-  }
-  dm_motor_runtime.control_enabled=enabled;
-}
-
-/* Local moves: arrive after 300 ms; a stop cancels the session. */
-static AppLocalMoveReply move_reply;
-static AppMotionLocalStatus motion;
-static float move_target[7], requested_speed;
-static uint32_t move_at;
-static unsigned move_count, ends, feeds;
-static uint8_t refuse_moves, fail_move_at;
-uint8_t AppLocalControl_RequestMove(const float target[7], float speed, uint32_t previous_id)
-{
-  assert(previous_id==(motion.owned?motion.id:0));
-  requested_speed=speed;
-  assert(speed>0 && speed<=TOOL_TRANSIT_SPEED_RAD_S);
-  ++move_reply.requested;
-  move_reply.processed=move_reply.requested;
-  if (refuse_moves) { move_reply.result=INFRABOT_REPLY_NOT_READY; move_reply.id=0; return 1; }
-  ++move_count;
-  memcpy(move_target,target,sizeof(move_target));
-  if (!motion.owned) { motion=(AppMotionLocalStatus){.owned=1}; eth_udp_command.control_mode=DM_ETH_CONTROL_NRT_JOINT; }
-  motion.id++;
-  motion.state=ARM_RUNNING;
-  move_reply.id=motion.id;
-  move_reply.result=0;
-  move_at=clock_ms;
-  if (fail_move_at && move_count==fail_move_at) { motion.state=ARM_FAILED; motion.reason=ARM_MOTOR_FAULT; }
-  return 1;
-}
-void AppLocalControl_EndMoves(void)
-{
-  ++ends;
-  motion.owned=0;
-  eth_udp_command.control_mode=DM_ETH_CONTROL_IDLE;
-}
-void AppLocalControl_MoveReply(AppLocalMoveReply *out) { *out=move_reply; }
-void AppMotion_LocalStatus(AppMotionLocalStatus *out) { *out=motion; }
-void AppMotion_FeedLocal(void) { ++feeds; }
-uint8_t AppMotion_Owned(void) { return motion.owned; }
-
-/* One LCD frame every 33 ms; a running local move lands on its target. */
 static void frame(ToolCalibrationKind k)
 {
-  clock_ms+=33;
-  const ToolAutoPhase phase=AppTool_AutoPhase();
-  const int side=(phase==TOOL_AUTO_INCREASING || phase==TOOL_AUTO_SAMPLE_UP) ? 1 :
-                 (phase==TOOL_AUTO_DECREASING || phase==TOOL_AUTO_SAMPLE_DOWN) ? -1 : 0;
-  if (motion.owned && motion.state==ARM_RUNNING && clock_ms-move_at>=300) {
-    memcpy(arm_q,move_target,sizeof(arm_q));
-    if (simulate_drag) for (unsigned j=1;j<7;++j) arm_q[j]-=.003f*side;
-    motion.state=ARM_DONE;
-  }
-  publish_arm();
-  if (simulate_drag && motion.state==ARM_DONE)
-    for (unsigned j=1;j<7;++j) dm_motors[j].torque+=side*friction[j]*DM_MOTOR_DIRECTION(j);
+  feedback_frame();
   AppTool_SampleTick(k);
 }
 static void frames(ToolCalibrationKind k, unsigned n) { for (unsigned i=0;i<n;++i) frame(k); }
@@ -143,25 +14,42 @@ static void capture(ToolCalibrationKind k, const float *q)
   frames(k,18);
 }
 
-/* Independent fixed-point fixture, pivot in base (0.294763,0.184437,0.524969) m.
- * Position-only numerical IK with the wrist angles prescribed. */
-static const float pivot_q[][7] = {
-  {.2571636f,1.7760069f,.4991796f,1.6454729f,.3714418f,.6531000f,1.2961936f},
-  {.2661981f,1.3198599f,.4778935f,1.2995048f,-.0759076f,-.4789853f,-.3587430f},
-  {.1806178f,1.6369210f,.4069779f,1.4158966f,.2520537f,.6574301f,.9814737f},
-  {.4731997f,1.8729897f,.6363975f,2.1143351f,.8768547f,-.6543582f,1.2177633f},
-  {.1857702f,1.3910606f,.4037013f,1.1440229f,-.6160531f,-.6030402f,.1125611f},
-  {.1245334f,1.4619387f,.3389009f,1.2501079f,-.6072139f,-.2922199f,.5181793f},
-  {.1250477f,1.3547688f,.3534401f,1.1656976f,.7228159f,.6264240f,.1031017f},
-  {.1926743f,1.2621820f,.3762309f,1.3071172f,.1307161f,-.0866311f,-.4044579f}
-};
 /* Library: edits apply in RAM, activation while the arm holds still in IDLE,
  * flash writes wait for every drive to be off. */
+static InfrabotToolReply read_tools(void)
+{
+  InfrabotToolRequest q={.magic=INFRABOT_MAGIC_TOOL_REQUEST,.version=1,.request_id=0x53687U};
+  q.crc32=infrabot_crc32(&q,sizeof(q)-4);
+  InfrabotToolReply r;
+  memset(&r,0x5a,sizeof(r));
+  const unsigned before=writes;
+  assert(AppToolInfo_Reply(&q,&r)==524);
+  assert(r.magic==INFRABOT_MAGIC_TOOL_REPLY && r.version==1 && r.request_id==q.request_id);
+  assert(r.frame_key==AppTool_FrameKey());
+  assert(r.crc32==infrabot_crc32(&r,sizeof(r)-4));
+  assert(!memcmp(r.applied.tcp_m,AppTool_Active()->tcp_m,sizeof(r.applied.tcp_m)));
+  assert(!memcmp(r.applied.rpy_rad,AppTool_Active()->rpy_rad,sizeof(r.applied.rpy_rad)));
+  assert(!memcmp(r.applied.com_m,AppTool_Active()->com_m,sizeof(r.applied.com_m)));
+  assert(r.applied.mass_kg==AppTool_Active()->mass_kg);
+  InfrabotToolReply bad;
+  ++q.crc32;
+  assert(!AppToolInfo_Reply(&q,&bad));
+  q.reserved=1;q.crc32=infrabot_crc32(&q,sizeof(q)-4);
+  assert(!AppToolInfo_Reply(&q,&bad));
+  q.reserved=0;q.version=2;q.crc32=infrabot_crc32(&q,sizeof(q)-4);
+  assert(!AppToolInfo_Reply(&q,&bad));
+  q.version=1;q.magic=INFRABOT_MAGIC_DIAG_REQUEST;q.crc32=infrabot_crc32(&q,sizeof(q)-4);
+  assert(!AppToolInfo_Reply(&q,&bad) && before==writes);
+  return r;
+}
 static void library_test(const ToolSample samples[8])
 {
   AppTool_Load();
   assert(AppTool_Editing()==TOOL_FLANGE_ID && AppTool_Name("Flange",0)==TOOL_EDIT_NAME);
   assert(AppTool_Name("Test",1)==TOOL_EDIT_OK && AppTool_Editing()==0);
+  InfrabotToolReply wire=read_tools();
+  assert(wire.active_id==INFRABOT_TOOL_FLANGE && !strcmp(wire.applied.name,"Flange"));
+  assert(!wire.flags && !wire.frame_key && !wire.saved[0].name[0]); /* draft is private */
   dm_motor_runtime.zero_valid = 1;
   /* The hold after STOP can retain the previous tool's feed-forward.
    * Refuse that manual capture without changing the hold. */
@@ -188,6 +76,9 @@ static void library_test(const ToolSample samples[8])
   /* Enabled and holding: stored and used at once, flash later. */
   assert(AppTool_Store()==TOOL_EDIT_OK && AppTool_Library()->count==1 && !writes && AppTool_Unsaved());
   assert(AppTool_Use(0)==TOOL_EDIT_OK && fabsf(AppTool_Active()->mass_kg-.46f)<.002f);
+  wire=read_tools();
+  assert(wire.active_id==0 && wire.flags==INFRABOT_TOOL_PENDING && wire.applied.revision==1);
+  assert(!memcmp(&wire.applied,&wire.saved[0],sizeof(wire.applied)) && !wire.frame_key);
   /* Hand-guiding (or any mode or motion) uses the profile: no switch. */
   eth_udp_command.control_mode=DM_ETH_CONTROL_GRAVITY_FREE;
   assert(AppTool_Use(TOOL_FLANGE_ID)==TOOL_EDIT_BUSY && AppTool_Library()->active==0);
@@ -195,19 +86,25 @@ static void library_test(const ToolSample samples[8])
   /* Disabled: the queue reaches flash, in order, once per disabled period. */
   enabled=0;publish_arm();can_write=0;
   assert(!AppTool_Flush() && AppTool_FlashFailed() && AppTool_Unsaved());
+  assert(read_tools().flags==(INFRABOT_TOOL_PENDING | INFRABOT_TOOL_FLASH_FAILED));
   can_write=1;
   assert(!AppTool_Flush()); /* no retry every frame */
   enabled=1;publish_arm();assert(!AppTool_Flush());
   enabled=0;publish_arm();persist_busy=1;assert(!AppTool_Flush());
   persist_busy=0;assert(AppTool_Flush() && writes==2 && !AppTool_Unsaved() && !AppTool_FlashFailed());
   assert(fabsf(stored.mass_kg-.46f)<.002f);
+  assert(!read_tools().flags);
   enabled=1;publish_arm();
   assert(AppTool_Name("DM4310",0)==TOOL_EDIT_OK && AppTool_Store()==TOOL_EDIT_OK);
   assert(!strcmp(AppTool_Library()->applied.name,"Test")); /* active snapshot is separate */
+  wire=read_tools();
+  assert(!strcmp(wire.applied.name,"Test") && !strcmp(wire.saved[0].name,"DM4310"));
+  assert(wire.applied.revision==1 && wire.saved[0].revision==2);
   assert(AppTool_Name("Probe",2)==TOOL_EDIT_OK && AppTool_Status(TOOL_PAYLOAD)->poses==0);
   assert(AppTool_Draft()->profile.mass_kg==AppTool_Active()->mass_kg);
   assert(AppTool_Name("DM4310",0)==TOOL_EDIT_NAME && AppTool_Store()==TOOL_EDIT_OK);
   assert(AppTool_Remove()==TOOL_EDIT_OK && !AppTool_Entry(1));
+  assert(read_tools().saved[1].name[0]==0);
   assert(AppTool_Edit(0)==TOOL_EDIT_OK && AppTool_Status(TOOL_PAYLOAD)->poses==8);
   assert(AppTool_DeleteSample(TOOL_PAYLOAD,2));
   assert(fabsf(AppTool_Sample(TOOL_PAYLOAD,2)->q[0]-samples[3].q[0])<1e-5f);
@@ -531,6 +428,71 @@ static void auto_test(void)
   AppTool_AutoStop();
   assert(!AppTool_AutoActive());
 }
+/* Reproduce a transient J7 speed excursion on the first approach of
+ * pose four. The controller is started exclusively by the local UI. */
+enum Disturbance { ONE_SPIKE, FAST, STALE, FAULT, OFF_TARGET, BAD_VALUE, CANCEL, WINDOW };
+
+static void payload_disturbance(enum Disturbance fault)
+{
+  const unsigned before=move_count;
+  const unsigned old_writes=writes;
+  const ArmToolLibrary saved=*AppTool_Library();
+  const AppToolStatus *s=AppTool_Status(TOOL_PAYLOAD);
+  assert(AppTool_AutoStart());
+  unsigned injected=0;
+  uint32_t when=0;
+  for (unsigned n=0;n<3000 && AppTool_AutoActive();++n) {
+    feedback_frame();
+    const int at_offset=AppTool_AutoPhase()==TOOL_AUTO_BELOW && motion.state==ARM_DONE;
+    const int at_sample=AppTool_AutoPhase()==TOOL_AUTO_SAMPLE_UP;
+    if (s->auto_pose==3 && (fault==WINDOW ? at_sample : at_offset)) {
+      if (!injected) when=clock_ms;
+      assert(move_count-before==(fault==WINDOW ? 15U : 14U));
+      if (fault!=ONE_SPIKE || !injected) {
+        dm_motors[6].velocity=.05128205f;
+        dm_motors[6].position-=.026f*DM_MOTOR_DIRECTION(6);
+      }
+      /* A hard fault even on a later joint wins over a speed miss. */
+      if (fault==STALE || fault==FAULT || fault==OFF_TARGET || fault==BAD_VALUE)
+        dm_motors[2].velocity=.06f;
+      if (fault==STALE) dm_motors[6].feedback_tick=clock_ms-31;
+      if (fault==FAULT) dm_motors[6].state=2;
+      if (fault==OFF_TARGET) dm_motors[6].position+=.14f;
+      if (fault==BAD_VALUE) dm_motors[6].velocity=NAN;
+      if (fault==CANCEL && injected==1) AppTool_AutoStop();
+      ++injected;
+    }
+    AppTool_SampleTick(TOOL_PAYLOAD);
+    if (injected && fault!=WINDOW && clock_ms-when<APP_LOCAL_MOVE_DWELL_MS)
+      assert(move_count==before+14);
+  }
+  assert(injected && !AppTool_AutoActive() && !motion.owned);
+  if (fault==ONE_SPIKE) {
+    assert(s->state==TOOL_FIT_READY && s->auto_pose==10 && move_count==before+43);
+    assert(fabsf(s->proposed.mass_kg-true_tool.mass_kg)<.003f);
+  } else {
+    assert(!s->preview && !s->poses && move_count-before==(fault==WINDOW ? 15U : 14U));
+    if (fault==CANCEL) assert(s->auto_result==TOOL_RUN_STOPPED);
+    else {
+      assert(s->state==TOOL_AUTO_STOPPED && s->auto_pose==3 && s->auto_result==TOOL_RUN_UNSTEADY);
+      assert(s->auto_failed_phase==(fault==WINDOW ? TOOL_AUTO_SAMPLE_UP : TOOL_AUTO_BELOW));
+      assert(s->auto_joint==(fault==WINDOW ? 0 : 7));
+      if (fault==FAST) {
+        assert(s->auto_detail==TOOL_SETTLE_SPEED);
+        assert(clock_ms-when>=TOOL_APPROACH_RESAMPLE_MS && clock_ms-when<TOOL_APPROACH_RESAMPLE_MS+33U);
+      } else if (fault==WINDOW) assert(s->auto_detail==TOOL_SETTLE_WINDOW);
+      else {
+        assert(injected==1);
+        if (fault==STALE) assert(s->auto_detail==TOOL_SETTLE_STALE);
+        if (fault==FAULT) assert(s->auto_detail==TOOL_SETTLE_DRIVE);
+        if (fault==OFF_TARGET) assert(s->auto_detail==TOOL_SETTLE_POSITION);
+        if (fault==BAD_VALUE) assert(s->auto_detail==TOOL_SETTLE_INVALID);
+      }
+    }
+  }
+  assert(!memcmp(AppTool_Library(),&saved,sizeof(saved)) && writes==old_writes);
+  publish_arm();
+}
 static void direction_test(const ToolSample *poses)
 {
   /* J1 turns around base Z. Both snapshots describe a consistent tool
@@ -597,6 +559,7 @@ static void direction_test(const ToolSample *poses)
   AppTool_Save(TOOL_TCP);
   assert(AppTool_Store()==TOOL_EDIT_OK && AppTool_Use(0)==TOOL_EDIT_OK);
   assert(fabsf(AppTool_Active()->tcp_m[2]-.083f)<.0001f);
+  assert(read_tools().frame_key!=0);
   assert(!memcmp(AppTool_Active()->rpy_rad,saved_angles,sizeof(saved_angles)));
   assert(AppTool_SetTcpGoal(6) && !AppTool_Status(TOOL_TCP)->preview);
   AppTool_Solve(TOOL_TCP);assert(AppTool_Status(TOOL_TCP)->state==TOOL_TARGET_COUNT);
@@ -684,6 +647,7 @@ int main(void)
   one_tap_test();
   ToolProfile_Apply(&(ArmToolProfile){0});
   auto_test();
+  for (unsigned f=ONE_SPIKE;f<=WINDOW;++f) payload_disturbance((enum Disturbance)f);
   assert(AppTool_Edit(0)==TOOL_EDIT_OK);
   direction_test(s);
   for (unsigned i=0;i<8;++i) s[i]=s[0];

@@ -27,10 +27,8 @@ void AppRtos_Start(void)
 #endif
   if (AppStartup_CreateMotorTask() != pdPASS) Error_Handler();
   if (AppPanel_CreateTask() != pdPASS) Error_Handler();
-#if DM_LCD_ENABLE
-  /* A display that cannot start must not stop the arm. */
-  if (AppLcdUi_CreateTask() != pdPASS) printf("LCD: task create FAILED; display static\r\n");
-#endif
+  /* With no panel the same low-priority task services SDK tool jobs. */
+  if (AppLcdUi_CreateTask() != pdPASS) printf("LCD: task create FAILED; tool commands unavailable\r\n");
   /* Nor can the run log. */
   if (AppLogTask_Create() != pdPASS) printf("LOG: task create FAILED; MCU run log disabled\r\n");
   printf("RTOS: ethernet/motor-startup/panel tasks created, network probe runs first, starting scheduler\r\n");

@@ -56,6 +56,9 @@ uint16_t AppInfo_Reply(const InfrabotInfoRequest *request, InfrabotInfoReplyV2 *
                           INFRABOT_CAP_RESUME | INFRABOT_CAP_LOCAL_GRAVITY | INFRABOT_CAP_ADMITTANCE |
                           INFRABOT_CAP_RUN_LOG | INFRABOT_CAP_PARAMETERS |
                           INFRABOT_CAP_DIAGNOSTICS;
+  /* Preserve the complete V1 reply for older clients. */
+  if (request->version == INFRABOT_INFO_V2)
+    info->capabilities |= INFRABOT_CAP_TOOL | INFRABOT_CAP_TOOL_CONTROL;
   info->crc32 = infrabot_crc32(info, offsetof(InfrabotInfoReply, crc32));
   if (request->version == INFRABOT_INFO_V1) return sizeof(*info);
 

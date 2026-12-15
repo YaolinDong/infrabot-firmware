@@ -27,11 +27,12 @@ int main(void)
 
     InfrabotInfoReply expected = reply.info;
     expected.version = request.version = INFRABOT_INFO_V2;
+    expected.capabilities |= INFRABOT_CAP_TOOL | INFRABOT_CAP_TOOL_CONTROL;
     expected.crc32 = infrabot_crc32(&expected, offsetof(InfrabotInfoReply, crc32));
     request.crc32 = infrabot_crc32(&request, offsetof(InfrabotInfoRequest, crc32));
     assert(AppInfo_Reply(&request, &reply) == sizeof(reply));
     assert(!memcmp(&expected, &reply.info, sizeof(expected)));
-    assert(reply.protocol_major == 1 && reply.protocol_minor == 1);
+    assert(reply.protocol_major == 1 && reply.protocol_minor == 2);
     assert(!strcmp(reply.board, "fire-h743-v2") && !strcmp(reply.arm_model, "H7C bare v1"));
     assert(!strcmp(reply.firmware_version, "01234567890123456789012"));
     assert(reply.crc32 == infrabot_crc32(&reply, offsetof(InfrabotInfoReplyV2, crc32)));

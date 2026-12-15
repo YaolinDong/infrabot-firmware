@@ -41,7 +41,14 @@ void AppMotion_PrintStatus(void); /* Low-priority status task only. */
 #define APP_MOTION_LOCAL_FEED_MS 500U
 /* Torque feed-forward at a commanded joint pose (rad -> N m); 0 = invalid. */
 typedef int (*AppMotionTorque)(const float q[ARM_AXES], float torque[ARM_AXES]);
-typedef struct { uint32_t id; uint8_t owned, state, reason; float max_error; } AppMotionLocalStatus;
+typedef struct {
+  uint32_t id;
+  uint8_t owned, state, reason;
+  /* DONE stays latched. A nonzero mask means a subsequent excursion
+   * has not yet been followed by another full dwell at the endpoint. */
+  uint8_t settling_mask;
+  float max_error;
+} AppMotionLocalStatus;
 /* command.torque is unused: each tick sends torque(command position). */
 uint8_t AppMotion_StartLocal(const ArmMoveCommand *command, AppMotionTorque torque,
                              uint8_t enabling, uint32_t *id);

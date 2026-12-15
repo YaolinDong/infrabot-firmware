@@ -65,6 +65,9 @@ extern "C" {
 #define INFRABOT_MAGIC_PARAM_REPLY 0x444D5041U   /* "DMPA" parameter service reply */
 #define INFRABOT_MAGIC_DIAG_REQUEST 0x444D4452U  /* "DMDR" diagnostic snapshot request */
 #define INFRABOT_MAGIC_DIAG_REPLY 0x444D4441U    /* "DMDA" diagnostic snapshot reply */
+#define INFRABOT_MAGIC_TOOL_REQUEST 0x444D5451U  /* "DMTQ" read-only tool query */
+#define INFRABOT_MAGIC_TOOL_REPLY 0x444D5450U    /* "DMTP" applied tool and saved library */
+#define INFRABOT_TOOL_V1 1U
 #define INFRABOT_PARAM_V1 1U
 #define INFRABOT_DIAG_V1 1U
 
@@ -79,7 +82,7 @@ extern "C" {
 /* A major change is incompatible. Minor revisions are additive; use
  * capability bits to discover features. A V1-only reply implies 1.0. */
 #define INFRABOT_PROTOCOL_MAJOR 1U
-#define INFRABOT_PROTOCOL_MINOR 1U
+#define INFRABOT_PROTOCOL_MINOR 2U
 #define INFRABOT_INFO_V1 1U
 #define INFRABOT_INFO_V2 2U
 #define INFRABOT_SYNC_V1 1U
@@ -179,6 +182,7 @@ extern "C" {
 #define INFRABOT_REPLY_NOT_READY 7U     /* not enabled / feedback stale / drive fault */
 #define INFRABOT_REPLY_PROTECTED 8U     /* read-only, protected register or value out of range */
 #define INFRABOT_REPLY_UNSUPPORTED 9U
+#define INFRABOT_REPLY_TOOL_MISMATCH 10U /* SET_CONTROL_MODE: TCP missing or changed */
 #define INFRABOT_SELFCHECK_REPLY_VALUE(joint, rid, result) \
   ((uint32_t)(joint) | ((uint32_t)(rid) << 8) | ((uint32_t)(result) << 16))
 
@@ -225,6 +229,8 @@ extern "C" {
 #define INFRABOT_CAP_RUN_LOG 0x00002000U    /* MCU run log on INFRABOT_LOG_PORT (DMLG) */
 #define INFRABOT_CAP_PARAMETERS 0x00004000U /* parameter service (DMPR/DMPA) on the command port */
 #define INFRABOT_CAP_DIAGNOSTICS 0x00008000U /* diagnostic snapshot (DMDR/DMDA) on the command port */
+#define INFRABOT_CAP_TOOL 0x00010000U /* DMTQ/DMTP and TCP check at Cartesian mode entry */
+#define INFRABOT_CAP_TOOL_CONTROL 0x00020000U /* DMTC/DMTA tool library edits, requires CAP_TOOL */
 
 /* ---- Controlled stop -----------------------------------------------------------
  * On a stop condition the MCU leaves the control mode for IDLE, brakes the
@@ -769,6 +775,106 @@ INFRABOT_STATIC_ASSERT(sizeof(InfrabotParamRequest) == 24U, "DMPR size");
 INFRABOT_STATIC_ASSERT(sizeof(InfrabotParamReply) == 80U, "DMPA size");
 INFRABOT_STATIC_ASSERT(offsetof(InfrabotParamReply, name) == 44U, "DMPA name offset");
 
+/* ---- Read-only tools (DMTQ -> DMTP on INFRABOT_COMMAND_PORT) -------------
+ * One atomic snapshot. The applied revision can differ from saved[active_id].
+ * Empty slots are zeroed. Flange has id 8, revision 0 and an identity TCP.
+ * The two flags describe pending/failed persistence of the whole library.
+ * For SET_CONTROL_MODE into RT_CARTESIAN or NRT_CARTESIAN, echo frame_key
+ * in register_value and set register_id to INFRABOT_TOOL_GUARD. A legacy
+ * request with both fields zero is accepted only with an identity TCP. */
+#define INFRABOT_TOOL_SLOTS 8U
+#define INFRABOT_TOOL_FLANGE 8U
+#define INFRABOT_TOOL_NAME_BYTES 14U
+#define INFRABOT_TOOL_PENDING 0x01U
+#define INFRABOT_TOOL_FLASH_FAILED 0x02U
+#define INFRABOT_TOOL_GUARD 0x54U
+typedef struct INFRABOT_PACKED {
+  uint32_t magic;
+  uint16_t version;
+  uint16_t reserved; /* must be zero */
+  uint32_t request_id;
+  uint32_t crc32;
+} InfrabotToolRequest;
+
+typedef struct INFRABOT_PACKED {
+  char name[INFRABOT_TOOL_NAME_BYTES]; /* NUL-terminated ASCII */
+  uint16_t revision;
+  float mass_kg;
+  float com_m[3];   /* center of mass relative to the flange */
+  float tcp_m[3];   /* TCP origin relative to the flange */
+  float rpy_rad[3]; /* flange to TCP, Rz(yaw) Ry(pitch) Rx(roll) */
+} InfrabotToolRecord;
+
+typedef struct INFRABOT_PACKED {
+  uint32_t magic;
+  uint16_t version;
+  uint8_t active_id;
+  uint8_t flags;
+  uint32_t request_id;
+  uint32_t frame_key;
+  InfrabotToolRecord applied;
+  InfrabotToolRecord saved[INFRABOT_TOOL_SLOTS];
+  uint32_t crc32;
+} InfrabotToolReply;
+
+INFRABOT_STATIC_ASSERT(sizeof(InfrabotToolRequest) == 16U, "DMTQ size");
+INFRABOT_STATIC_ASSERT(sizeof(InfrabotToolRecord) == 56U, "DMTP tool size");
+INFRABOT_STATIC_ASSERT(offsetof(InfrabotToolReply, applied) == 16U, "DMTP applied offset");
+INFRABOT_STATIC_ASSERT(sizeof(InfrabotToolReply) == 524U, "DMTP size");
+
+/* Tool library edits. PREPARE (ticket=serial=0) obtains an endpoint- and
+ * body-bound ticket. Echo it with serial=1 to apply one edit. Advance the
+ * serial only on a matching RUNNING reply. Retries do not extend the
+ * deadline. A cancel request uses the same ticket and body. Operations
+ * 5-7 are retired. Keep v1 field offsets and zero all reserved bytes. */
+#define INFRABOT_MAGIC_TOOL_COMMAND 0x444D5443U /* DMTC */
+#define INFRABOT_MAGIC_TOOL_RESULT  0x444D5441U /* DMTA */
+#define INFRABOT_TOOL_ADD       1U
+#define INFRABOT_TOOL_UPDATE    2U /* also rename */
+#define INFRABOT_TOOL_REMOVE    3U
+#define INFRABOT_TOOL_SWITCH    4U
+#define INFRABOT_TOOL_LEASE_MS  500U
+#define INFRABOT_TOOL_OK         0U
+#define INFRABOT_TOOL_PREPARED   1U
+#define INFRABOT_TOOL_RUNNING    2U
+#define INFRABOT_TOOL_BUSY       3U
+#define INFRABOT_TOOL_INVALID    4U
+#define INFRABOT_TOOL_CHANGED    5U
+#define INFRABOT_TOOL_EXPIRED    6U
+#define INFRABOT_TOOL_FULL       7U
+#define INFRABOT_TOOL_UNSAVED    8U
+#define INFRABOT_TOOL_STOPPED    9U
+#define INFRABOT_TOOL_FAILED    13U
+#define INFRABOT_TOOL_DRAFT     14U
+#define INFRABOT_TOOL_NOT_READY 15U
+
+typedef struct INFRABOT_PACKED {
+  uint32_t magic;
+  uint16_t version;
+  uint8_t op, cancel;
+  uint32_t request_id, ticket, serial;
+  uint32_t library_key; /* from the last DMTP, checked before execution */
+  uint8_t id, reserved[3];
+  InfrabotToolRecord record; /* ADD/UPDATE only. revision = 0 / previous revision */
+  uint8_t reserved_data[336];
+  uint32_t crc32;
+} InfrabotToolCommand;
+
+typedef struct INFRABOT_PACKED {
+  uint32_t magic;
+  uint16_t version;
+  uint8_t op, status;
+  uint32_t request_id, ticket, serial;
+  uint8_t id, flags, reserved[2];
+  InfrabotToolRecord record; /* saved after add/update, applied after switch/remove */
+  uint8_t reserved_data[84];
+  uint32_t crc32;
+} InfrabotToolResult;
+INFRABOT_STATIC_ASSERT(offsetof(InfrabotToolCommand, record)==28U, "DMTC record offset");
+INFRABOT_STATIC_ASSERT(offsetof(InfrabotToolResult, record)==24U, "DMTA record offset");
+INFRABOT_STATIC_ASSERT(sizeof(InfrabotToolCommand)==424U, "DMTC size");
+INFRABOT_STATIC_ASSERT(sizeof(InfrabotToolResult)==168U, "DMTA size");
+
 /* ---- Diagnostic snapshot (DMDR -> DMDA on INFRABOT_COMMAND_PORT) ------------
  * Read-only health of the controller, open to any PC and never taking control
  * of the arm.  One request in, one reply out, sent from the command port to the
@@ -864,6 +970,26 @@ static inline uint32_t infrabot_crc32(const void *data, size_t length)
       crc = (crc >> 1) ^ (0xEDB88320U & (0U - (crc & 1U)));
   }
   return ~crc;
+}
+
+/* Exclude the request id and asynchronous flash flags from the edit guard. */
+static inline uint32_t infrabot_tool_library_key(const InfrabotToolReply *r)
+{
+  return infrabot_crc32((const uint8_t *)r + offsetof(InfrabotToolReply, applied),
+                        offsetof(InfrabotToolReply, crc32) - offsetof(InfrabotToolReply, applied))
+         ^ r->active_id;
+}
+
+/* Consistency check, not authentication. Zero denotes only the flange frame.
+ * Use the original little-endian float fields, never converted Euler angles. */
+static inline uint32_t infrabot_tool_frame_key(const float tcp_m[3], const float rpy_rad[3])
+{
+  if (!(tcp_m[0] || tcp_m[1] || tcp_m[2] || rpy_rad[0] || rpy_rad[1] || rpy_rad[2])) return 0U;
+  float values[6];
+  memcpy(values, tcp_m, 3 * sizeof(float));
+  memcpy(values + 3, rpy_rad, 3 * sizeof(float));
+  const uint32_t crc = infrabot_crc32(values, sizeof(values));
+  return crc ? crc : 1U;
 }
 
 /* ---- Damiao drive registers ---------------------------------------------------

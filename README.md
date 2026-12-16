@@ -9,7 +9,7 @@ STM32H743 firmware for the InfraBot H7C seven-axis arm, with a 1 kHz motor loop,
 ## Hardware and control
 
 - Fire H743 Challenger V2 with LAN8720A Ethernet, SDRAM and a 4.3-inch 480×272 or 5-inch 800×480 RGB touch panel. [4.3-inch baseboard](https://github.com/YaolinDong/infrabot-pcb-4p3)
-- Seven Damiao CAN FD joints and an optional J8 gripper. Kinematics and gravity compensation use the H7C bare-arm model. [Robot description](https://github.com/YaolinDong/infrabot-description)
+- Seven Damiao CAN FD joints and an optional J8 gripper. The controller combines the [H7C bare-arm model](https://github.com/YaolinDong/infrabot-description) with the applied tool’s TCP and payload parameters.
 - Joint and Cartesian RT/NRT commands, local inverse kinematics, gravity compensation, impedance and admittance control. The LCD shows drive status, network configuration and a 3D arm view. Signed A/B updates support trial boot and rollback.
 
 ## Tool profiles and calibration in [v0.3.1](https://github.com/YaolinDong/infrabot-firmware/releases/tag/v0.3.1)
@@ -20,9 +20,13 @@ Open **Settings → Tools** on the 4.3-inch panel or **SETTINGS** on the 5-inch 
 
 ## PC Cartesian control
 
-**Check your firmware and SDK before switching modes.** With released firmware v0.3.0 and SDK 0.2.1, a nonzero TCP can make a Cartesian hold command move the tool. Avoid PC Cartesian modes with this combination. SDK 0.2.2 refuses PC Cartesian entry on v0.3.0 because that firmware cannot report the selected TCP.
+**Check your firmware and SDK before switching modes.** With released firmware v0.3.0 and SDK 0.2.1, a nonzero TCP can make a Cartesian hold command move the tool. Avoid PC Cartesian modes with this combination. SDK versions 0.2.2 and 0.2.3 refuse PC Cartesian entry on v0.3.0 because that firmware cannot report the selected TCP.
 
-Pair firmware v0.3.1 with [SDK v0.2.2](https://github.com/YaolinDong/infrabot-sdk/releases/tag/v0.2.2) for [tool queries and Cartesian frame checks](docs/protocol.md#工具快照与笛卡尔模式切换). Use the [controller screen](docs/lcd.md) for payload identification and TCP calibration. The [SDK tool library](docs/protocol.md#工具管理) reads, edits and switches profiles.
+Use firmware v0.3.1 with [SDK v0.2.3](https://github.com/YaolinDong/infrabot-sdk/releases/tag/v0.2.3) and protocol 1.2. SDK 0.2.2 introduced the tool API. Identify the payload and calibrate TCP position and orientation on the [controller screen](docs/lcd.md#工具负载辨识与-tcp-标定). Use the SDK to [read, edit and switch tool profiles](https://github.com/YaolinDong/infrabot-sdk/blob/v0.2.3/docs/tools.md).
+
+Before entering a PC Cartesian mode, the SDK reads the applied tool. The controller [checks the TCP](docs/protocol.md#工具快照与笛卡尔模式切换) at mode entry. After a successful switch, use `robot.cartesian_hold()` for the initial target. `Robot.forward(q)` always returns the bare flange pose. Use `Robot.forward_tcp(q, tool)` for the tool pose.
+
+[SDK guides](https://github.com/YaolinDong/infrabot-sdk/blob/v0.2.3/docs/README.md) · [SDK firmware update guide](https://github.com/YaolinDong/infrabot-sdk/blob/v0.2.3/docs/firmware-update.md) · [Tool protocol](docs/protocol.md#工具管理)
 
 ## Quick start
 

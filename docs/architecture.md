@@ -8,12 +8,16 @@ The control modules use the declarations in `app/platform.h` and `app/platform_d
 
 ## H7C（无实体法兰） 机械臂模型和 MCU 本地重力补偿
 
-MCU 和 InfraBot SDK 统一使用 H7C（无实体法兰） 的七个活动关节，TCP 为 **base_link → Link_flange**。
-虚拟法兰通过 `Joint_flange` 固定在 Link_7 上，不占用 J8。原点位于安装面中心，相对旧 TCP 沿原法兰 −X 移动 5 mm，轴向不变。七轴全零时法兰 XYZ 约为
-**(53.000, 0.253, 220.675) mm**。旧结构的笛卡尔目标需重新核对；更新固件时同步更新 PC 模型。
+MCU 和 SDK 共用 H7C 的七个活动关节。虚拟法兰 `Link_flange` 通过 `Joint_flange` 固定在 `Link_7` 上，不占用 J8。原点位于安装面中心，相对旧 TCP 沿原法兰 −X 移动 5 mm，轴向不变。七轴全零时，裸法兰在基座坐标系下的 XYZ 约为 **(53.000, 0.253, 220.675) mm**。沿用旧结构的笛卡尔目标前，请重新核对参考点，并同步更新 PC 模型。
 
-本地 `GRAVITY_FREE`、`GRAVITY_LOCK` 和阻抗前馈使用 [H7C 裸臂辨识 v1 URDF](../models/h7c/infrabot-H7C_v1.urdf) 及[配套关节参数](../models/h7c/infrabot-H7C_v1_friction.yaml)，LCD 模型名为 `H7C bare v1`。源包是 `infrabot-H7C_urdf_v1`；辨识更新了质量、质心和关节偏置/摩擦项，质心处的转动惯量锁定为 CAD。重力前馈包括 `offset + spring*q`；速度相关摩擦补偿比例保持 0，与 PC 手拖验证一致。夹爪和实体法兰均未计入模型。
-[辨识前的 CAD 模型](../models/h7c/infrabot-H7C.urdf) 仅作对照；`models/gravity_v1/` 是更早的另一结构，不用于当前固件。运动学、TCP、电机方向、编码器零位和力矩保护未变。
+**法兰与工具坐标系。** 选择 `Flange` 时，TCP 和裸法兰重合。启用自定义工具后，`T_base_tcp = T_base_flange × T_flange_tcp`。工具档案中的 `tcp_m` 和 `rpy_rad` 分别以 m 和 rad 表示，旋转顺序为 `Rz(yaw) Ry(pitch) Rx(roll)`。SDK 的 `Robot.forward(q)` 计算裸法兰位姿，`Robot.forward_tcp(q, tool)` 使用给定快照。进入 PC 笛卡尔模式时使用[生效工具及其坐标系校验值](protocol.md#工具快照与笛卡尔模式切换)。SDK 的 `update()` 只保存修订版。按名称切换或在屏幕上选择“保存并使用”后，新参数才生效。三维预览不改变当前工具。
+
+**重力补偿。** 本地 `GRAVITY_FREE`、`GRAVITY_LOCK` 和阻抗前馈使用 [H7C 裸臂辨识 v1 URDF](../models/h7c/infrabot-H7C_v1.urdf) 及[配套关节参数](../models/h7c/infrabot-H7C_v1_friction.yaml)，LCD 模型名为 `H7C bare v1`。源包 `infrabot-H7C_urdf_v1` 更新了质量、质心和关节偏置及摩擦项，质心处的转动惯量锁定为 CAD 值。重力前馈包括 `offset + spring*q`，速度相关摩擦补偿比例保持 0。裸臂模型不含实体法兰和夹爪。
+
+[ToolProfile_Apply](../control/tool_calibration.c) 将工具质心和 TCP 位置从法兰系转换到 `Link_7`，并更新运动学和重力补偿。生效工具的质量与质心决定附加重力矩，TCP 的位置和方向决定工具位姿。辨识期间采用裸臂基准，避免已有负载干扰采样。切换工具不改写 URDF。参见[负载辨识和 TCP 标定](lcd.md#工具负载辨识与-tcp-标定)及 [SDK 工具管理](https://github.com/YaolinDong/infrabot-sdk/blob/v0.2.3/docs/tools.zh-CN.md)。
+
+[辨识前的 CAD 模型](../models/h7c/infrabot-H7C.urdf) 仅作对照。`models/gravity_v1/` 是更早的另一结构，不用于当前固件。
+
 原包说明指出 J5 的定义与 **H7C 原始导出**相差约 90°，上机先核对机械轴、驱动正方向与模型显示，再验收笛卡尔和重力模式。
 
 开机默认进入屏幕 `HOME` 页，点 `ENABLE ARM` 使能 J1–J7。尚未完成模式自检时，这个按钮会先
